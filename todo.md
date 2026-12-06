@@ -1,0 +1,333 @@
+# Goggles 3 Analog — TODO & Working Log
+
+Last updated: 2026-12-06
+Device: DJI Goggles 3 `e3t_zv902`, firmware `01.00.1600` (build 38460), `mp_state=product`
+Goal: **standalone analog 5.8 GHz FPV** — goggles receive and display the video themselves,
+**no external module / dongle / receiver**.
+Current status: **paused for documentation**. Live path = internal WiFi combo chip (Unisoc SC2355 / Marlin3Lite).
+
+> Confidence tags: **[O]** observed on device, **[D]** derived/verified from binaries, **[I]** inferred / unproven.
+
+---
+
+## 0. TL;DR — where we actually are
+
+- Every software-reachable surface of the **S2/O4 radio** has been mapped and tested. It is a hard wall:
+  signed + TBIE-encrypted firmware, OTP-fused keys, no code-region SDRH writes.
+- **Visor proves standalone analog is reachable with a data-only SDRH patch** (it ships unsigned data
+  patches), but the patch content is closed-source and not derivable blind.
+- Therefore the live path is the **separate WiFi combo chip**: its firmware `wcnmodem.bin` is
+  **plaintext and unsigned**, and it contains RX I/Q calibration, a sniffer, RF-test code and
+  an FM control block.
+- We already own the two primitives needed to drive that firmware:
+  1. **NPI control channel** — generic-netlink `SPRDWL_NL` → `WIFI_CMD_NPI_MSG` (tool `npitool`).
+  2. **Raw modem memory read/write** via `/dev/wcn_op` ioctl `0xFF01/0xFF02` (tool `wcnreg`).
+- **The one missing link:** a firmware command/mode that starts raw I/Q sampling on a chosen
+  5.8 GHz channel, and the path where those samples come back (NPI response, SDIO packet stream,
+  or a debug buffer in modem RAM).
+- Overall progress: **~45%**. All walls are mapped; the one live door is located but not opened.
+
+---
+
+## 1. Progress scoreboard
+
+| Workstream | State | % |
+|---|---|---|
+| S2 secure boot / IM\*H / TBIE | Fully reversed, wall confirmed | 100 |
+| SDRH unsigned patch format | Solved, crafter reproduces samples byte-exact | 100 |
+| E3T software attack surface | Enumerated, all analog paths closed | 100 |
+| Recovery / root / SELinux ops | Proven, repeatable | 100 |
+| WiFi driver + NPI transport | Working end-to-end | 90 |
+| Raw modem memory access | Working (`/dev/wcn_op`) | 95 |
+| WiFi firmware RE | Core regions + strings mapped; dispatcher unknown | 55 |
+| **Capture / I/Q trigger** | **Not found — critical path** | **10** |
+| I/Q sample transport off-chip | Unknown | 0 |
+| Analog FM demodulator | NEON code written, not validated on real samples | 65 |
+| Display injection | tinkerglass path known; analog window not started | 30 |
+| **End-to-end analog FPV** | — | **0** |
+
+Weighted overall: **~45%**.
+
+---
+
+## 2. What is proven — do not redo
+
+### 2.1 Platform / access
+- Root ADB `uid=0` (`u:r:su:s0`), serial `987654321ABCDEF`, tinkerglass v0.1.1 installed.
+- SELinux must be re-set **permissive after every cold boot**:
+  `printf "\x00" | dd of=/dev/mem bs=1 seek=$((0x17b6649))`
+- `/dev/wcn_op` remains usable across WiFi chip resets.
+- Recovery drill passed; device always comes back.
+
+### 2.2 S2 / O4 radio — closed
+- IM\*H v2 image format reversed; PRAK RSA-3072 public key extracted; bootarea decoded.
+- SDRH container format + integrity solved; crafter reproduces all samples byte-exactly.
+- **SDRH code-region writes are blocked by the bootloader allowlist** — data regions only.
+- **TBIE**: 16-byte AES key in S2 OTP blocks all S2 firmware decryption. No published key works.
+  Not software-recoverable. This is the hard wall.
+- `mp_state` is OTP-fused; AMT task dispatch crypto-gated on production; crash-dump hunt
+  exhausted (70+ triggers, all negative).
+- Analog-related E3T surfaces closed: `analog_bypass`, `/dev/dji_vtx`, `/dev/dji_video_in`,
+  Iris display processor, AMT dispatch.
+
+### 2.3 WiFi combo chip — open
+- Part: **Unisoc SC2355 / Marlin3Lite**, SDIO combo (WiFi + BT + GNSS), driver `sprdwl_ng.ko`.
+- Driver module: `/system/lib/modules/sprdwl_ng.ko` (unstripped, DWARF available).
+  Dependency `uwe5622_bsp_sdio.ko` is already loaded at boot.
+- `insmod /system/lib/modules/sprdwl_ng.ko` → `wlan0` appears, MAC `0c:9a:e6:60:28:86`.
+- Firmware: `/vendor/connectivity/firmware/wcnmodem.bin`, **947,120 bytes, plaintext, unsigned**.
+- Linked base **0x100000**, image runs `0x100000–0x1E73B0`.
+- Live RAM dump of that range differs from the file in only **18,857 / 236,780 words (~8%)**
+  → the file is the running build; the rest is runtime state.
+- Separate **MAC ROM** at `0x200000–0x2E0000` (917,504 B), dumped live. Vector table:
+  SP=`0x001E6000`, reset=`0x00201635`. Strings show `rom/hal_11ac/MAC/machw_common_rom.c`,
+  `cmd_rx_rom.c`, `cmd_signal_rom.c`, `cmd_tx_rom.c`, `wlan_misc_sta_rom.c`.
+- Reads above `0x2E0000` return zeros.
+
+### 2.4 WiFi firmware contents (the useful part)
+- `npi_tx_handler` name at file `0x80A14` (VA `0x180A14`); `smi_npi.c` at `0x48760`;
+  `smi_npi_api.c` at `0x673F4`.
+- Chip ID string is **driver-generated**: `"0UniSoC,Marlin3Lite_AB_0x2355B001"`.
+- **Sniffer support exists in firmware** even though the driver exposes no monitor mode:
+  `host_cmd_sniffer_cfg`, `sniffer_set_filter`, `execute_sniffer_req`,
+  `WIFI_CMD_SNIFFER_CONFIG` (file `0x81F30`), `wlnpi_cmd_set_roam_test`.
+- **RF test / calibration code**: `bt_calibration_rx_iq.c` — RX I/Q calibration path.
+- **FM block**: `marlin_fm_ctrl.c` — FM control code present (likely broadcast-FM RX, not 5.8 GHz;
+  purpose unconfirmed, do not over-index on it).
+- `start capture config>>>>>>>>>>>>>>>` at file `0x5DBAC` / `end capture config` at `0x5DBE0`,
+  `wlan_debug.c` at `0x5DC14`. **Correction:** the function at `0x15DAF4` that owns these strings
+  is a **register dump** (reads PHY regs `0x400F1000`, `0x400F4500`, `0x400F20AC`, `0x400F4000`),
+  not an I/Q capture function. Dead end for raw samples.
+- 5 GHz channel table extends to **channels 184–216 (5920–6080 MHz)**, overlapping the upper
+  analog FPV band.
+- `WIFI_CMD_*` debug name table at file `0x7EF60`: `{u32 id, char *name}` pairs, IDs 1..96.
+
+### 2.5 NPI control channel — working
+- Generic netlink family `SPRDWL_NL`, resolved at runtime (id **1022** = `0x3FE`).
+- Driver cmd `WIFI_CMD_NPI_MSG = 33`, `NPI_GET = 34`, `ASSERT = 35`, `FLUSH_SDIO = 36`,
+  `RSSI_MONITOR = 75`, `WIFI_CMD_MAX = 96` (from `sprdwl_ng.ko` DWARF, `sc2355/cmdevt.h`).
+- Netlink command `1`; attributes `IFINDEX=1`, `AP2CP=2`, `CP2AP=3`.
+- NPI frame host→CP: `{u8 type=1; u8 subtype; u16 len}` + data.
+- Reply CP→AP: `{u8 type=2; u8 subtype; u16 len; int status}` + data. Timeout 3 s.
+- `GET_CHIPID` (136/0x88) is intercepted **in the driver** (`npi.c`) and answered locally.
+- `SET_WLAN_CAP` (40/0x28) payload is a 4-byte flag (`SPRDWL_STA_GC_EN_SLEEP=3` / `NO_SLEEP=0`);
+  driver allocates an 8-byte send buffer and calls `sprdwl_npi_send_recv`.
+- Verified replies:
+  - subtype `0x88` → chip ID string above.
+  - subtype `0x2F` → MAC `e6602886`.
+- Driver logs `[iwnpi][SEND]/[RECV]`, `cmd_id:33 [WIFI_CMD_NPI_MSG]`.
+
+### 2.6 Raw modem memory access — working
+- `/dev/wcn_op` ioctl ABI, 24-byte struct:
+  ```c
+  struct wcn_op_attr_t {
+      u32 addr;      // offset 0
+      u32 _pad0;
+      u64 buf;       // user pointer
+      int length;
+      u32 _pad1;
+  };
+  ```
+- `ioctl(fd, 0xFF01, &attr)` = read, `ioctl(fd, 0xFF02, &attr)` = write.
+- Addresses `0x0` and `0x100000` alias the same image (linked base 0x100000).
+
+### 2.7 Crash forensics — subtype 0x75
+- Empty NPI frame subtype `0x75` deterministically faults the WiFi firmware:
+  ```
+  WCN Assert in nvic_fault.c line 256
+  [Mfault!(PC-2189be LR-20d741 CFSR-82 MMAR-e4)]
+  ```
+- Exact instruction: `0x2189BE: str.w r1, [r0, #0xE4]` with `r0` = null entry from a MAC-ROM
+  property table → fault address `0xE4`.
+- The chip watchdog resets itself; `sprdwl_ng` is auto-unloaded and `wlan0` disappears.
+  GNSS firmware re-downloads on recovery. Reload driver to continue.
+- `0x75` needs a **typed payload**, not an empty frame. Do not retry blind.
+
+---
+
+## 3. Corrections — kill these dead ends
+
+1. **`0x4387C` is NOT an NPI subtype table.** It is a 166-entry init literal pool of Thumb
+   pointers that startup code copies into the WLAN **ops struct at `0x123FCC`**. The
+   `0x146CAD` entry found during the crash analysis is the callback at ops+`0x69C`
+   (`0x146D1D`, `0x146EBD`, `0x146EEB`, `0x147665`, `0x146171` sit around it).
+   The 166 entries are valid Thumb code pointers (entry 1 = `0x123FCC`, even/anomalous).
+2. **`0x146CAD` is a callback, not a subtype handler.** The subtype `0x75` → handler route is
+   still unproven.
+3. **`0x143490` loading `0x14387C`** is the ops-struct initializer, not a dispatcher.
+4. **`start/end capture config` is a PHY register dump**, not I/Q capture.
+5. **`0x14B5C0: cmp r5,#0x75`** is literal-pool garbage; the function ends at `0x14B65E`.
+6. **`0x14897A` as "subtype 0x75 MAC property write"** is a *hypothesis* only. No direct xref
+   to any `0x1489xx` function exists in the file, live RAM, or MAC ROM — they are likely reached
+   through ops tables. Do not treat as confirmed.
+7. **`Marlin3Lite` string** has no direct pointer refs; the chip-ID string is built by the driver.
+8. **Monitor mode via nl80211 is unavailable**; managed-mode channel set fails `-95`.
+9. `0x4387C` entry 40 (`0x16A2F3`) / 117 / 136 correlations from earlier are **withdrawn** —
+   they were based on the wrong table model.
+
+---
+
+## 4. Open questions
+
+1. **Where is the real NPI subtype dispatcher?** Not found yet. Candidates: an ops-table call
+   in `smi_npi.c` region (`0x148xxx`), or MAC-ROM code. A `tbb [pc, r3]` at `0x148726` exists
+   inside a switch, but is not confirmed as the NPI subtype switch.
+2. **Which NPI subtypes start RF test / I/Q capture / sniffer?** Unknown. Subtypes `0x76–0xFF`
+   are untested (scan died at `0x75`).
+3. **How are I/Q samples delivered?** Three candidates: NPI reply payload (unlikely for volume),
+   SDIO data frames to the driver (needs a host-side reader), or a raw buffer in modem RAM
+   readable via `/dev/wcn_op` (most promising for prototyping).
+4. **Is the WiFi 5 GHz front-end actually connected to an antenna** in Goggles 3? Assumed yes
+   (WiFi is a product feature) but not physically verified.
+5. **What does Visor's data-only SDRH patch change?** Could bypass the whole WiFi path if the
+   patch files ever surface. Keep as parallel path, do not spend time blind.
+6. **Can the WiFi chip tune 5645–5945 MHz continuously** (analog channels), or only the standard
+   5 MHz raster? Table suggests raster channels; need per-channel test.
+
+---
+
+## 5. TODO — priority order
+
+### P0 — Find the capture trigger (critical path)
+- [ ] Re-run NPI scan **one subtype at a time**, `0x76–0xFF`, with driver reload between any
+      crash, logging full replies. Never scan a range in one process again.
+- [ ] First test plausible RF-test/sniffer subtypes with **typed payloads**. Priorities:
+      sniffer config (search driver `npi.c` + firmware strings), RSSI monitor (`0x4B`),
+      RF test/calibration commands.
+- [ ] Correlate `WIFI_CMD_*` IDs (name table at `0x7EF60`) with NPI subtypes. The table gives
+      IDs 1..96; determine whether NPI subtype == command ID or a separate namespace.
+- [ ] Locate the real dispatcher: find code that reads NPI header `[+1]` and switches. Search
+      for `ldrb r?, [r?, #1]` near `smi_npi.c` / `npi_tx_handler` refs, and for `tbb`/`tbh`
+      switch tables in `0x148xxx` and MAC ROM.
+- [ ] Once a handler is found, dump its string/register refs to identify its function.
+- [ ] Try `0x75` again only with a well-formed payload: likely `payload[0]=type/index`,
+      `payload[1..4]=value` (hypothesis). Test indices 0..15 one at a time; stop on first fault.
+
+### P1 — Prove raw sample delivery
+- [ ] Instrument modem RAM: snapshot `0x100000–0x1E73B0` before/after a capture attempt; diff
+      for ring buffers (large monotonic regions, `0xAA/0x55` patterns, I/Q interleave).
+- [ ] Watch SDIO: check `dmesg`, driver debugfs/proc entries, `sprdwl_ng` RX counters during
+      capture. If samples come as packets, find the driver RX path and tap it.
+- [ ] Check for debug char devices / proc nodes created by `sprdwl_ng` or `uwe5622_bsp_sdio`
+      (e.g. `/proc/net/sprdwl*`, `/sys/kernel/debug/*`, `/dev/slog_wcn0`).
+- [ ] Inspect `bt_calibration_rx_iq.c` functions: find the buffer they fill and who reads it.
+
+### P2 — Channel / RF control
+- [ ] Find the NPI command that sets channel + bandwidth (driver `WIFI_CMD_SET_CHANNEL = 7`;
+      check whether NPI has a direct equivalent).
+- [ ] Test tuning at analog channels (5658, 5732, 5800, 5860, 5917) via the firmware's own
+      channel table; note `-95` failure mode on the driver path.
+- [ ] Confirm RX gain/AGC control exists (RF test commands) so weak analog video is usable.
+
+### P3 — Demod + display
+- [ ] Validate `sdr_analog/` FM demodulator on synthetic I/Q (tone + PAL/NTSC composite).
+- [ ] Feed real captured I/Q once P1 succeeds; output YUV/NV12 frames.
+- [ ] Inject frames into the goggles display path via tinkerglass (`pcdisplay`) as a proof of
+      concept, then find a native surface (VIDEO0) for the final version.
+- [ ] Measure end-to-end latency; analog FPV needs < ~40 ms glass-to-glass.
+
+### P4 — Productize / persistence
+- [ ] Package the trigger + capture + demod as a single on-device service.
+- [ ] Survive cold boot: SELinux poke, driver load, WiFi firmware download, service start.
+- [ ] Handle WiFi chip resets/asserts gracefully (auto-reload driver, re-issue capture).
+- [ ] Document the exact NPI sequence and memory addresses for reproducibility.
+
+### P5 — Parallel / fallback
+- [ ] Keep an eye out for Visor SDRH patch files; if obtained, diff against stock data regions.
+- [ ] UVC dongle fallback works today (~$15, external) — only if the no-hardware goal is relaxed.
+
+---
+
+## 6. Experiment runbook (WiFi)
+
+### Restore after a firmware crash
+```sh
+adb shell 'insmod /system/lib/modules/sprdwl_ng.ko'
+adb shell 'ip link show wlan0'          # expect MAC 0c:9a:e6:60:28:86
+```
+`uwe5622_bsp_sdio` stays loaded; only `sprdwl_ng` unloads. `/dev/wcn_op` survives.
+
+### NPI one-shot
+```sh
+adb push /tmp/opencode/npitool /data/local/tmp/
+adb shell 'chmod 755 /data/local/tmp/npitool'
+adb shell '/data/local/tmp/npitool 1 88'          # GET_CHIPID
+adb shell '/data/local/tmp/npitool 1 2f'          # MAC
+adb shell '/data/local/tmp/npitool 1 4b'          # RSSI monitor probe
+adb shell '/data/local/tmp/npitool 1 76 aa bb cc' # typed payload
+```
+Payload args are raw bytes after the 4-byte NPI header.
+
+### NPI cautious scan (single subtype, reload on crash)
+```sh
+for st in $(seq 0x76 0xff); do
+  adb shell "/data/local/tmp/npitool 1 $(printf %02x $st)" || break
+  adb shell 'ip link show wlan0 >/dev/null 2>&1' || adb shell 'insmod /system/lib/modules/sprdwl_ng.ko'
+done
+```
+
+### Raw modem read / dump
+```sh
+adb push /tmp/opencode/wcnreg /data/local/tmp/
+adb shell '/data/local/tmp/wcnreg read 100000 16'
+adb shell '/data/local/tmp/wcnreg dump 100000 64'   # count = words
+```
+
+### Full live dump (host side)
+Use `wcnreg` in chunks, or the existing `wcndump` helper; pull to
+`/tmp/opencode/img100000.bin` (0x100000–0x1E73B0) and `img200000.bin` (0x200000–0x2E0000).
+Then diff against `wifi_chip/wcnmodem.bin` to spot runtime buffers.
+
+---
+
+## 7. Tools & files
+
+### Host tools (in `/tmp/opencode/`)
+| File | Purpose |
+|---|---|
+| `npitool.c` / `npitool` | NPI send/receive/scanner over `SPRDWL_NL` |
+| `wcnreg.c` / `wcnreg` | `/dev/wcn_op` raw read/write/dump |
+| `wcndump.c` / `wcndump` | bulk modem dumper |
+| `wcnfind.c` / `wcnfind` | pointer/string search helper |
+| `wcnmodem.elf`, `wcnmodem.dis` | disassemblable wrapper (base 0x100000) + full Thumb-2 disasm |
+| `img200000.elf`, `img200000.dis` | MAC ROM wrapper (base 0x200000) + disasm |
+| `sprdwl.dwarf` | full DWARF dump of `sprdwl_ng.ko` |
+| `npi_tbl.py` | table/pointer inspection helper |
+| `uwe5622-mainline-main/` | mainline driver source (`npi.c`, `npi.h`, `cmdevt.h`) |
+
+### Repo files
+- `wifi_chip/wcnmodem.bin` — plaintext WiFi modem firmware (device copy, 947,120 B).
+- `wifi_chip/sprdwl_ng.ko` — vendor driver (DWARF source of truth).
+- `wifi_chip/uwe5622_bsp_sdio.ko` — SDIO BSP driver.
+- `wifi_chip/gnssmodem.bin`, `dji_engpc`, `libengpc_adapt.so` — related combo-chip artifacts.
+- `sdr_analog/` — NEON FM/NTSC demodulator for the E3T A55.
+- `KNOWLEDGE_BASE.md` — full project record; §18 covers the WiFi path.
+- `firmware_re/` — SDRH tooling, samples, REA evidence, original findings.
+
+### Live dumps
+- `/tmp/opencode/img100000.bin` — live `0x100000–0x1E73B0`.
+- `/tmp/opencode/img200000.bin` — live MAC ROM `0x200000–0x2E0000`.
+
+---
+
+## 8. Session log
+
+### 2026-12-05 — S2 wall reached
+- Completed IM\*H / SDRH / TBIE analysis; code-region writes, mp_state, AMT dispatch, crash dumps
+  all closed by experiment. Recovery drill passed.
+
+### 2026-12-06 — WiFi path opened
+- Confirmed `wcnmodem.bin` plaintext/unsigned; dumped live modem + MAC ROM.
+- Solved `/dev/wcn_op` ioctl ABI; raw read/write proven.
+- Built `npitool`; NPI protocol verified end-to-end (chip ID, MAC).
+- Scanned NPI subtypes `0x00–0x75`; `0x75` crashed firmware at `0x2189BE` (null property table).
+- Recovered driver; `wlan0` restored.
+- Debunked `0x4387C` as a subtype table (ops-struct init pool); corrected several handler
+  attributions. Real dispatcher still unknown.
+- **Paused for documentation** (this file + README + KNOWLEDGE_BASE §18).
+
+### Next session — start here
+1. Re-scan subtypes `0x76–0xFF` one at a time, logging replies, driver reload on crash.
+2. Hunt the real dispatcher (NPI header byte +1 switch; ops-table calls; `tbb` tables).
+3. Correlate `WIFI_CMD_*` IDs with NPI subtypes; find sniffer/RF-test/IQ commands.
+4. If a capture trigger appears, snapshot modem RAM before/after and diff for sample buffers.
