@@ -1,0 +1,32 @@
+#!/system/bin/sh
+
+tmp_file="/tmp/sdr_shell.tmp"
+
+alias v1_sender="dji_mb_ctrl -S test -R diag"
+alias sed="busybox sed"
+
+sdr_shell() {
+	host=14
+	if [ $# -gt 1 ] && [ "$1" = "peer" ]; then
+		host=9
+		shift
+		cmd="$@\r"
+	fi
+	#add \r as cmd tail
+	data=`echo "$@\r" | xxd -p`
+	v1_sender -g $host -t 0 -s 0x9 -c 0x55 00640018$data > $tmp_file
+	line=`cat $tmp_file | grep -n "Resp message" | cut -d: -f1`
+	if [ -z "$line" ]; then
+		echo "cmd $@ no response"
+	else
+		line=$((line + 1))
+		# get data from Resp message
+		rsp=`tail -n+$line $tmp_file`
+		#convert hex to string
+		rsp=`echo $rsp | xxd -r -p`
+		echo "$rsp"
+	fi
+}
+
+sdr_shell "$@"
+

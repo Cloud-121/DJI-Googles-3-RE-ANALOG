@@ -1,0 +1,17 @@
+{
+    "version": 1,
+    "fastboot": [
+        {"gpt": "modem-pub_key",         "image": "/vendor/modem_firmware/sparrow2/bootarea.img"},
+        {"gpt": "modem-sparrow-scp",     "image": "/vendor/modem_firmware/sparrow2/scp.img"     },
+        {"gpt": "modem-sparrow-info",    "image": "/cali/sdr/nvram/share_info.bin"              },
+        {"gpt": "modem-sparrow-amt",     "image": "/cali/sdr/nvram/amt.bin"                     },
+        {"gpt": "modem-sparrow-pwr",     "image": "/vendor/modem_firmware/sparrow2/pwr.bin"     },
+        {"gpt": "modem-sparrow-cpnvram", "image": "/cali/sdr/nvram/cp_nvram.bin"                },
+        {"gpt": "modem-sparrow-rfnvram", "image": "/cali/sdr/nvram/rf_nvram.bin"                },
+        {"gpt": "modem-sparrow-ipc",     "image": "/vendor/modem_firmware/sparrow2/ipc.bin"     },
+        {"gpt": "modem-sparrow-dsp",     "image": "/vendor/modem_firmware/sparrow2/dsp.img"     },
+        {"gpt": "modem-sparrow-l1c",     "image": "/vendor/modem_firmware/sparrow2/l1c.img"     },
+        {"gpt": "modem-sparrow-cp",      "image": "/vendor/modem_firmware/sparrow2/cp.img"      },
+        {"gpt": "modem-sparrow-ap",      "image": "/vendor/modem_firmware/sparrow2/ap.img"      }
+    ]
+}
