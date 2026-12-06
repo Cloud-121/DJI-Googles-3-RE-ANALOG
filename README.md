@@ -4,6 +4,12 @@ hiii, this is my inprogress work and is not done or may never be done.
 
 But unlike others,,, i blieve all work should be open source.
 
+### Radio module
+
+I've mostly given up, There is a lot of info in KNOWLEDGE_BASE.md about what was tried.
+
+### Wifi module
+---
 **Progress: ~45%.** all the walls are mapped,, one live door is located but not opened yet.
 
 ## what already works
