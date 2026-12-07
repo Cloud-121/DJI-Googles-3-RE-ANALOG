@@ -106,9 +106,9 @@ Weighted overall: **~55%** (updated 2026-12-06 session 2 — see `wifi_chip/IQ_C
 | Display injection (`sdr-view` / analog menu) | **UI overlay live + real surface capture** | 95 |
 | Native `wm1695` AP/L1C hook | Addresses not yet ported | 25 |
 | Cold-boot packaging | Volatile only | 0 |
-| **End-to-end analog FPV** | RF + decode + on-goggles overlay proven | **90** |
+| **End-to-end analog FPV** | RF + decode + on-goggles overlay + continuous (gate stopped) | **95** |
 
-Weighted overall: **~90%** (updated 2026-12-07 session 3).
+Weighted overall: **~95%** (updated 2026-12-07 session 3).
 
 ---
 
@@ -469,6 +469,13 @@ Then diff against `wifi_chip/wcnmodem.bin` to spot runtime buffers.
     extended the self-test to cover the G3 path.
   - This closes the loop: selector row → `menu.cmd` "analog" → host watcher →
     hook + daemon + tune + analog menu opens → canvas renders.
+- **Idle-search gate STOPPED (session 3, this turn):** the L1C idle-search loop
+  (`l1c_period` → `deferred_300d0` @ `0x710300D0`) was the periodic RX gate.
+  A 2-word pre-boot patch at `0x710300E8`/`0x710300EC` (gate B) makes the
+  state-5/6 retune conditional on `ctx+5` (`0x71251165`/`0x71251185`), an
+  unused per-link byte (init skips `+5..+0x13`). The runtime toggle writes
+  `0x01`/`0x00` to those addresses. `signal_db` now holds at −29 dBm for 9+ s
+  with no ~525 ms off-windows. The gate is **stopped**, not just mitigated.
 - Current UI frame is washed out at −55…−65 dBm (weak VTX orientation); at −38 dBm
   the scene/OSD are clear. The lower third of the canvas is the known 240-line
   field / full-height TODO.

@@ -26,6 +26,14 @@ stock teal goggles UI is underneath, and the ODJI canvas overlay is on top
 decode; the black lower area is the known 240-line/full-height issue. This is a
 real surface dump, not a mock-up.*
 
+![Stable on-goggles analog picture after the idle-search gate was stopped](docs/odji_stable_b6_5828.png)
+
+*After the L1C idle-search gate was neutralized (2-word pre-boot patch +
+runtime hold byte): `signal_db` holds at **−29 dBm for 9+ s straight** with no
+off-windows. The canvas now shows a stable, continuous analog picture over the
+stock UI (this capture is from a weaker −62 dBm instant; at −29 dBm the scene is
+clear).*
+
 ## Where it is now
 
 - Device: DJI Goggles 3 `e3t_zv902`, firmware `01.00.1600` (build `38460`),
@@ -39,6 +47,10 @@ real surface dump, not a mock-up.*
 - Live VTX: **B6 5828.5 MHz, −38 dBm, NTSC** (measured line period 976 samples
   @ 15.36 MSPS = 15.734 kHz). The FM polarity is inverted relative to the
   demodulator's default; the fixed-grid decoder handles it.
+- **The idle-search gate is stopped.** A 2-word pre-boot patch in `deferred_300d0`
+  (`0x710300E8`/`0x710300EC`) plus a runtime hold byte at `0x71251165`/`0x71251185`
+  neutralizes the L1C idle-search retune. `signal_db` now holds steady at −29 dBm
+  with no ~525 ms off-windows; the analog picture is continuous.
 - I/Q: `RXDFE` → SHARERAM `0x731d8000`; `CMD_IQ_CAPTURE` gives 16 ms of
   single-antenna un-duplicated 15.36 MSPS I/Q. USB 3.0 bulk measured at
   **~16–20 MB/s** on this unit.
@@ -84,7 +96,9 @@ real surface dump, not a mock-up.*
 1. **Canvas full-height + contrast** — the current `OSDR` canvas shows the
    240-line NTSC field in the upper part of the 640×360 canvas, and a weak VTX
    (−55…−65 dBm) washes out the scene. Scale the field to full height and add a
-   contrast/AGC clamp for marginal signals.
+   contrast/AGC clamp for marginal signals. **The idle-search gate is now stopped**
+   (2-word pre-boot patch + runtime hold byte), so the picture is continuous
+   instead of freezing 30% of the time.
 2. **Transport / frame rate** — 15.36 MSPS I/Q is ~123 MB/s, USB delivers
    ~16–20 MB/s, so the daemon gets 16 ms snatches and a PAL field (20 ms) cannot
    fit. NTSC (16.7 ms) fits almost exactly; 7.68 MSPS / int8 streaming is the
