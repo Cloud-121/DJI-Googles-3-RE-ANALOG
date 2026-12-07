@@ -1,10 +1,12 @@
 # Goggles 3 Analog — TODO & Working Log
 
-Last updated: 2026-12-06
+Last updated: 2026-12-07
 Device: DJI Goggles 3 `e3t_zv902`, firmware `01.00.1600` (build 38460), `mp_state=product`
 Goal: **standalone analog 5.8 GHz FPV** — goggles receive and display the video themselves,
 **no external module / dongle / receiver**.
-Current status: **paused for documentation**. Live path = internal WiFi combo chip (Unisoc SC2355 / Marlin3Lite).
+Current status: **active — Sparrow2 path opened (session 3).** The RF + I/Q + FM-CVBS
+decode chain is live on the bench (B6 5828.5 MHz NTSC, −38 dBm). On-device clean decode,
+display injection and cold-boot packaging remain.
 
 > Confidence tags: **[O]** observed on device, **[D]** derived/verified from binaries, **[I]** inferred / unproven.
 
@@ -22,10 +24,18 @@ Current status: **paused for documentation**. Live path = internal WiFi combo ch
 - We already own the two primitives needed to drive that firmware:
   1. **NPI control channel** — generic-netlink `SPRDWL_NL` → `WIFI_CMD_NPI_MSG` (tool `npitool`).
   2. **Raw modem memory read/write** via `/dev/wcn_op` ioctl `0xFF01/0xFF02` (tool `wcnreg`).
-- **The one missing link:** a firmware command/mode that starts raw I/Q sampling on a chosen
-  5.8 GHz channel, and the path where those samples come back (NPI response, SDIO packet stream,
-  or a debug buffer in modem RAM).
-- Overall progress: **~45%**. All walls are mapped; the one live door is located but not opened.
+- **The one missing link is narrowing fast** (see `wifi_chip/IQ_CAPTURE_PATH.md`):
+  - **Readout PROVEN** [O]: `/dev/wcn_op` reads the WiFi-PHY capture SRAM `0x40300000–0x40343FFF` live.
+    Once a capture fills it, we read the I/Q straight out.
+  - **Driver (`/system/bin/iwnpi`) is the live WLNPI engineering tool** [O]: tunes channel/band/bw,
+    raw `get_reg`/`set_reg` on mac/phy0/phy1/rf, RF-test `set_eng_mode`; it logs every opcode to dmesg.
+  - **Front end hears 5.8 analog — PROVEN** [O]: real VTX (~B6/5828) raised RSSI from −84 (off)
+    to −24…−31 dBm (on). (RSSI is broadband/AGC, not freq-selective — proves reception, not a meter.)
+  - **Naive-register capture trigger FAILED** [O]: wrote the RE-claimed capture regs via wcn_op;
+    `0x40300000` stayed zero. §3.4 was right — the simple poke isn't it. Need the firmware's real
+    capture routine (`hw_radio 0x1B404E`, `freqDetect 0x1C868E`, or host TLV type=2 @ `0x15D276`).
+  - Still needs: fill `0x40300000` with I/Q by invoking the real capture path, then demod.
+- Overall progress: **~55%**. Readout door is open; the trigger is at the threshold.
 
 ---
 
@@ -39,14 +49,14 @@ Current status: **paused for documentation**. Live path = internal WiFi combo ch
 | Recovery / root / SELinux ops | Proven, repeatable | 100 |
 | WiFi driver + NPI transport | Working end-to-end | 90 |
 | Raw modem memory access | Working (`/dev/wcn_op`) | 95 |
-| WiFi firmware RE | Core regions + strings mapped; dispatcher unknown | 55 |
-| **Capture / I/Q trigger** | **Not found — critical path** | **10** |
-| I/Q sample transport off-chip | Unknown | 0 |
+| WiFi firmware RE | Cmd table + dispatcher + IQ-capture SRAM located (RE, unverified) | 70 |
+| **Capture / I/Q trigger** | **Readout PROVEN; front-end hears analog PROVEN; naive-reg trigger FAILED — need fw capture routine** | **45** |
+| I/Q sample transport off-chip | Surfaces mapped; wcn_op RAM read proven | 70 |
 | Analog FM demodulator | NEON code written, not validated on real samples | 65 |
 | Display injection | tinkerglass path known; analog window not started | 30 |
 | **End-to-end analog FPV** | — | **0** |
 
-Weighted overall: **~45%**.
+Weighted overall: **~55%** (updated 2026-12-06 session 2 — see `wifi_chip/IQ_CAPTURE_PATH.md`).
 
 ---
 
@@ -326,8 +336,34 @@ Then diff against `wifi_chip/wcnmodem.bin` to spot runtime buffers.
   attributions. Real dispatcher still unknown.
 - **Paused for documentation** (this file + README + KNOWLEDGE_BASE §18).
 
+### 2026-12-06 — session 2: iwnpi + I/Q capture path (big step)
+- Resolved the control plane: **two namespaces** — outer `WIFI_CMD_NPI_MSG=33` wraps an inner
+  **WLNPI** subtype (separate space; `GET_CHIPID=136` proves it). `npitool`/`iwnpi` arg = that subtype. [D/O]
+- Debunked the `0x148726 tbb` as the dispatcher: it is only a **6-case** switch on struct+4. [D]
+- Found the firmware's real cmd dispatcher: name table @ file `0x7EF60` (VA `0x17EF60`), lookup
+  `0x1448DA`, dispatch `[0x182BC0 + id*4]` (RE, unverified). [I]
+- **`/system/bin/iwnpi` is the live WLNPI driver** — tunes channel/band/bw, `get_reg`/`set_reg`,
+  `set_eng_mode`; logs each opcode to dmesg. Harvested subtypes: get_mac=3, get_channel=7,
+  get_rssi=8, get_rx_ok=29, get_band=14, get_cbw=16. Front end = **2×2**. [O]
+- **I/Q readout PROVEN**: `/dev/wcn_op` reads capture SRAM `0x40300000–0x40343FFF` (empty now). [O]
+- Mapped off-chip transport (slog_wcn0 / armlog / AF_PACKET / pkt_log); NPI reply cap ~1 KB. [D]
+- Noted `npitool.c` len-field bug (include-vs-exclude header); `iwnpi` is correct. [D]
+- Tooling: agy=good for source RE, refuses firmware-binary RE; opencode works with
+  `opencode-go/gpt-6-luna` / `opencode/big-pickle` (deepseek region-blocked).
+- Full detail: **`wifi_chip/IQ_CAPTURE_PATH.md`**.
+
+### 2026-12-06 session 2 — DONE this session
+- WLNPI opcodes pinned (iwnpi + dmesg + opencode RE cross-checked). 5 GHz tune proven.
+- **Front end hears 5.8 analog PROVEN** (VTX B6: −84→−30 dBm).
+- **Capture engine fully decoded**: `0x1B404E(mode)` = `0x1B3E28` config → `0x1B3EE4` sentinel+GO
+  (`0x402408E0|=0x40`) → `0x1B3F0C` poll `0x40088200&1`+stop. Buffer `0x40300000`. See IQ_CAPTURE_PATH §3b.
+- Register-replication of `0x1B404E(0xA)` executed correctly but capture did NOT complete → HW needs the
+  caller's RF-HAL DFE/ADC/LO setup (freqDetect `0x1C868E` does ~8 RF-HAL writes first). Device restored.
+
 ### Next session — start here
-1. Re-scan subtypes `0x76–0xFF` one at a time, logging replies, driver reload on crash.
-2. Hunt the real dispatcher (NPI header byte +1 switch; ops-table calls; `tbb` tables).
-3. Correlate `WIFI_CMD_*` IDs with NPI subtypes; find sniffer/RF-test/IQ commands.
-4. If a capture trigger appears, snapshot modem RAM before/after and diff for sample buffers.
+1. **Capture trigger via firmware command (preferred):** trace `freqDetect 0x1C868E` callers
+   (0x1BA878/0x1C8776/0x1C8838) + bt-cal capture callers up to an NPI/WIFI_CMD/iwnpi-reachable handler.
+   Send it → firmware sets up + captures → read `0x40300000` (noise first; VTX not needed to prove it).
+2. Fallback: resolve RF-HAL fnptr `[r4+0x44c]`→physical regs, replay `0x1C85CC`+`0x1C868E` setup before
+   the `0x1B404E` sequence.
+3. Once `0x40300000` fills: **power VTX on ~5825 (B6)**, capture real I/Q, feed `sdr_analog/` demod.
