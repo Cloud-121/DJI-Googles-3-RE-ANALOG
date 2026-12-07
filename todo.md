@@ -469,13 +469,19 @@ Then diff against `wifi_chip/wcnmodem.bin` to spot runtime buffers.
     extended the self-test to cover the G3 path.
   - This closes the loop: selector row → `menu.cmd` "analog" → host watcher →
     hook + daemon + tune + analog menu opens → canvas renders.
-- **Idle-search gate STOPPED (session 3, this turn):** the L1C idle-search loop
-  (`l1c_period` → `deferred_300d0` @ `0x710300D0`) was the periodic RX gate.
-  A 2-word pre-boot patch at `0x710300E8`/`0x710300EC` (gate B) makes the
-  state-5/6 retune conditional on `ctx+5` (`0x71251165`/`0x71251185`), an
-  unused per-link byte (init skips `+5..+0x13`). The runtime toggle writes
-  `0x01`/`0x00` to those addresses. `signal_db` now holds at −29 dBm for 9+ s
-  with no ~525 ms off-windows. The gate is **stopped**, not just mitigated.
+- **Idle-search gate STOPPED and on-device verified (session 3, 2026-12-07):** the
+  L1C idle-search loop (`l1c_period` → `deferred_300d0` @ `0x710300D0`) was the
+  periodic RX gate. `s2_ap_bringup.py` now applies the **state-6-only** gate at
+  `0x71030124`/`0x71030128` (gates the `call_4dfe` remote retune on `ctx+5`
+  `0x71251165`/`0x71251185`, default 0 ⇒ inert). The daemon toggles it via
+  `hold 1`/`hold 0` (u32 RMW at `0x71251164`/`0x71251184`). **Verified with VTX on
+  B6 5828 NTSC:** both armed and released run 10–12 s with `hsync=100`, continuous
+  frame advance, signal −29…−65 dBm, **no −110/no-sync off-window, 0 stalls**. The
+  old ~525 ms gate is not reproducible on the Band-4-expanded build; the residual
+  −38⇄−65 oscillation is unchanged by the hold (state-5 `FUN_71036fd8` reprogram /
+  AGC noise, not a retune away). See `l1c-idle-search.md` §9. The stronger
+  before-state-5 patch (`0x710300E8`) is deliberately **not** default (it skips the
+  RXDFE descriptor rebuild and can stop DMA).
 - Current UI frame is washed out at −55…−65 dBm (weak VTX orientation); at −38 dBm
   the scene/OSD are clear. The lower third of the canvas is the known 240-line
   field / full-height TODO.
@@ -487,10 +493,11 @@ Then diff against `wifi_chip/wcnmodem.bin` to spot runtime buffers.
   (tinkerglass-style `duss_hal_display_*`) is the cleaner long-term fix.
 
 ### Next session — start here (Sparrow2 path)
-1. **Stop the L1C idle search (critical path for smooth video):** the handover
-   doc's gate B (patch the re-scan store to be flag-conditional) is the right
-   approach. L1C plaintext is dumped; find the store into `g_link_ctx` scan
-   slots from the re-scan path. Opus subagent is on it.
+1. **L1C idle search — DONE/verified (was critical path):** state-6 gate shipped in
+   `s2_ap_bringup.py` (`0x71030124`), runtime `hold 1/0` in the daemon. On-device
+   test: armed and released both stable (no off-window). No further action needed
+   for smooth video; keep `hold 1` armed. The stronger before-state-5 variant
+   (`0x710300E8`) remains an optional experiment (risk: stops RXDFE DMA).
 2. **Live-test the analog selector mod:** deploy `mod_analog_select.so` + enable
    flag, restart UI, verify the "Analog" row appears in the switch-aircraft popup,
    select it, confirm `menu.cmd` gets "analog" and the host watcher runs the
@@ -505,6 +512,22 @@ Then diff against `wifi_chip/wcnmodem.bin` to spot runtime buffers.
 6. **Transport / frame rate:** evaluate 7.68 MSPS int8 streaming / `CMD_IQ_STREAM_I8`
    and `CMD_STREAM_RAW` pacing for a smoother picture.
 7. **Cold-boot packaging:** keep the volatile proof repeatable; do not write flash.
+
+### 2026-12-07 — session 3.1: gate-B on-device verification + live display
+- Re-ran bringup (za530_pro staging) to restore a clean volatile hook after USB
+  teardown; confirmed state-6 gate patch at `0x71030124` applies and hook pings.
+- Added a `hold 1`/`hold 0` runtime toggle to `s2_sdr_daemon` (u32 RMW at
+  `0x71251164`/`0x71251184`) for A/B testing without changing mode.
+- Added USB `CLEAR_HALT` (and `s2_usb3_ctl reset`) recovery for a bulk endpoint left
+  stalled by a killed client; re-running bringup remains the hard recovery.
+- **Result:** with VTX on B6 5828 NTSC, `hold 1` and `hold 0` both run with
+  `hsync=100`, continuous frames, signal −29…−65 dBm, no −110/no-sync off-window,
+  0 stalls over 10–12 s. The ~525 ms gate is not reproducible on the Band-4 build;
+  state-6 gate is default-inert safety, not the active discriminator. Stronger
+  before-state-5 patch (`0x710300E8`) intentionally left off (stops RXDFE DMA).
+- **Display confirmed live:** daemon decoding 5828 NTSC, `sdr-view` blitting the
+  640×360 canvas into both 1920×1080 UI dmabufs (`blit … surfaces=2`, log advancing),
+  canvas header `mode=1 freq=5828 hsync=100`. Camera OSD/scene readable.
 
 ### Older next session (WiFi fallback, kept for history)
 1. **Capture trigger via firmware command (preferred):** trace `freqDetect 0x1C868E` callers
