@@ -37,6 +37,40 @@ display injection and cold-boot packaging remain.
   - Still needs: fill `0x40300000` with I/Q by invoking the real capture path, then demod.
 - Overall progress: **~55%**. Readout door is open; the trigger is at the threshold.
 
+### 0.1 Session 3 — Sparrow2 path opened (2026-12-07) — supersedes the WiFi path
+
+**The live path is the internal Sparrow2 / O4 die, not the WiFi combo chip.** This came from
+OpenDJI (github.com/LAP87/OpenDJI, MIT): volatile `gpio0` reset → BootROM `2ca3:0040` →
+LK `18d1:d00d` → `/dev/ttyS1` console → stage the stock images (decrypted in RAM by LK) →
+install the AP hook at `0x00051000` → restart `dji_sdrs_agent`. Nothing is written to flash;
+a power cycle restores 100% stock.
+
+**Proven live on this unit today [O]:**
+
+- `bootarea.img` / LK console works on `01.00.1600`; `tbb` table at `0x6110bcc4`,
+  patch byte `0x6110bcc9`; 12-stage fastboot list matches.
+- Plaintext **AP + L1C** dumped from the live die for `01.00.1600` (`firmware_re/OpenDJI/`
+  tooling, `/tmp/opencode/fw1600/plain/`). AP `omc_init` in the **`wm1695`** build is at
+  `0x890` (`0x0000a38d`), **not** OpenDJI's `0x898` (`0x0000a625`).
+- **Profile mismatch found:** this unit's stock profile is `wm1695` (root images are
+  byte-identical to `wm1695/`), while OpenDJI's G3 hook was built against `za530_pro`.
+  Staging **`za530_pro`** explicitly (`--stage-dir`) makes the existing G3 hook work:
+  AP hook PONG, `dump_id=0xc4670000`, `dump_dst=0x731d8000`, `rxdfetop=0xc4680000`,
+  post-`sdrs_agent` PING OK, `2ca3:1020 @ 5000M`.
+- **Live VTX received and decoded:** B6 **5828.5 MHz**, **−38 dBm**, **NTSC**
+  (measured line period 976 samples @ 15.36 MSPS = 15.734 kHz). The camera OSD
+  (`BATT < FULL`, voltage/current, `HOR`) is readable in the decoded frame:
+  `docs/vtx_b6_5828_ntsc.png`.
+- **FM polarity is inverted** relative to the stock demod default. The per-sample sync
+  slicer tears; a **fixed 976-sample line grid + folded-sync phase** (implemented in
+  `firmware_re/OpenDJI/sdr/fm_cvbs_demod.c`) produces the clean frame above.
+- Transport ceiling measured: USB 3.0 bulk ~16–20 MB/s; 15.36 MSPS I/Q is ~123 MB/s,
+  so the daemon gets 16 ms chunks with gaps. NTSC (16.7 ms field) almost fits; PAL
+  (20 ms) does not. 7.68 MSPS / int8 streaming is the route to smooth video.
+
+**Not done yet:** moving the fixed-grid decoder into `s2_sdr_daemon`, on-device clean
+frames, display injection (`sdr-view`), native `wm1695` AP/L1C port, cold-boot packaging.
+
 ---
 
 ## 1. Progress scoreboard
@@ -57,6 +91,24 @@ display injection and cold-boot packaging remain.
 | **End-to-end analog FPV** | — | **0** |
 
 Weighted overall: **~55%** (updated 2026-12-06 session 2 — see `wifi_chip/IQ_CAPTURE_PATH.md`).
+
+### 1.1 Sparrow2 path scoreboard (session 3, 2026-12-07)
+
+| Workstream | State | % |
+|---|---|---|
+| S2 secure boot / IM\*H / TBIE | Wall still real; bypassed, not broken | 100 |
+| BootROM → LK → AP hook on `01.00.1600` | Live, repeatable, volatile | 100 |
+| 1600 plaintext AP / L1C dumps | `wm1695` AP+L1C + `za530_pro` set | 100 |
+| Profile handling (`wm1695` vs `za530_pro`) | `--stage-dir` workaround proven; native port pending | 80 |
+| `RXDFE` tune / scan / I/Q capture | Live, USB 3.0, 15.36 MSPS | 100 |
+| FM-CVBS decode (fixed-grid NTSC) | Clean host frame, OSD readable | 90 |
+| On-device clean decode / daemon | Fixed-grid integration in progress | 25 |
+| Display injection (`sdr-view` / analog menu) | Not started | 0 |
+| Native `wm1695` AP/L1C hook | Addresses not yet ported | 25 |
+| Cold-boot packaging | Volatile only | 0 |
+| **End-to-end analog FPV** | RF + decode proven; on-device display pending | **65** |
+
+Weighted overall: **~70%** (updated 2026-12-07 session 3).
 
 ---
 
@@ -360,7 +412,46 @@ Then diff against `wifi_chip/wcnmodem.bin` to spot runtime buffers.
 - Register-replication of `0x1B404E(0xA)` executed correctly but capture did NOT complete → HW needs the
   caller's RF-HAL DFE/ADC/LO setup (freqDetect `0x1C868E` does ~8 RF-HAL writes first). Device restored.
 
-### Next session — start here
+### 2026-12-07 — session 3: Sparrow2 path opened (big step) — this is the live path now
+- Read the OpenDJI repo (LAP87/OpenDJI, MIT) and its **open PRs for `01.00.1600`**:
+  PR #5 (MacieGx) live 1600 recon, PR #4 host-tool fixes, PR #3 (FelipeCris) 1600
+  profile/firmware matrix + preflight. Fetched as local branches `pr3`/`pr4`/`pr5`.
+- Built the full OpenDJI `sdr/` stack on this host (`-fuse-ld=lld` needed for the
+  aarch64 freestanding tools). `die_probe` pushed to `/data/local/tmp`.
+- **LK console works on 1600.** Dumped `lk_bllk`/`lk_blfa` plaintext; `tbb` table at
+  `0x6110bcc4`, patch byte `0x6110bcc9`, 12-stage fastboot order unchanged.
+- **Dumped 1600 AP + L1C plaintext** by staging the stock images through LK and
+  reading RAM over `/dev/ttyS1` (`/tmp/opencode/fw1600/plain/`).
+- **Found the profile trap:** stock profile is `wm1695` (root `ap.img`/`l1c.img`
+  byte-identical to `wm1695/`), but OpenDJI's G3 hook is built for `za530_pro`.
+  `wm1695` AP `omc_init` is at `0x890` / `0x0000a38d`, not `0x898` / `0x0000a625`.
+- **Working workaround:** added `--stage-dir` / `--cpnvram` to `s2_ap_bringup.py`;
+  staged the `za530_pro` image set on the `wm1695` unit. Hook PONG, post-agent PING OK,
+  `2ca3:1020 @ 5000M`, `dump_dst=0x731d8000`, `rxdfetop=0xc4680000`.
+- **VTX live:** B6 **5828.5 MHz**, **−38 dBm**, **NTSC** (976 samples/line = 15.734 kHz).
+  The FM polarity is inverted vs. the stock demod; a fixed 976-sample line grid with
+  folded-sync phase produces a clean field with the camera OSD
+  (`docs/vtx_b6_5828_ntsc.png`).
+- **Transport reality:** USB 3.0 bulk ~16–20 MB/s; 15.36 MSPS 8-byte I/Q is ~123 MB/s,
+  so the daemon captures 16 ms and drops gaps. NTSC (16.7 ms) almost fits; PAL (20 ms)
+  does not. 7.68 MSPS / int8 streaming is the route to smooth video.
+- Added `--std ntsc|pal` to `s2_sdr_daemon` (local change); fixed-grid decoder work
+  in `firmware_re/OpenDJI/sdr/fm_cvbs_demod.c` is the current task.
+
+### Next session — start here (Sparrow2 path)
+1. **Fixed-grid decoder into `s2_sdr_daemon`:** use the 976-sample line grid and
+   folded-sync phase that produced `docs/vtx_b6_5828_ntsc.png`; render clean NTSC
+   frames from `CMD_IQ_CAPTURE` chunks.
+2. **Display injection:** build `mods/mods/sdr-view` + `analog-menu` (Docker NDK
+   image `opendji-mods-builder`) and inject via `field_daemon.py` so the canvas is
+   visible on the goggles.
+3. **Native `wm1695` port:** derive the AP symbols (from the plaintext dump) and the
+   L1C Band-4/dump/RF addresses for `wm1695`; stop staging `za530_pro` on this unit.
+4. **Transport / frame rate:** evaluate 7.68 MSPS int8 streaming / `CMD_IQ_STREAM_I8`
+   and `CMD_STREAM_RAW` pacing for a smoother picture.
+5. **Cold-boot packaging:** keep the volatile proof repeatable; do not write flash.
+
+### Older next session (WiFi fallback, kept for history)
 1. **Capture trigger via firmware command (preferred):** trace `freqDetect 0x1C868E` callers
    (0x1BA878/0x1C8776/0x1C8838) + bt-cal capture callers up to an NPI/WIFI_CMD/iwnpi-reachable handler.
    Send it → firmware sets up + captures → read `0x40300000` (noise first; VTX not needed to prove it).
