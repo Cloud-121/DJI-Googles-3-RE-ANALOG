@@ -18,6 +18,14 @@ composite or a screenshot.*
 The HUD is the daemon's `OSDR` canvas; the scene and camera OSD are the live decode.
 The black lower area is the 240-line NTSC field inside the 640×360 canvas.*
 
+![Actual 1920×1080 UI surface captured from dji_glasses](docs/odji_ui_b6_5828.png)
+
+*Actual 1920×1080 surface captured from the running `dji_glasses` process: the
+stock teal goggles UI is underneath, and the ODJI canvas overlay is on top
+(`ODJI SDR B6 5828M | -62dBm | NTSC BW | H240 V1`). The scene is the live analog
+decode; the black lower area is the known 240-line/full-height issue. This is a
+real surface dump, not a mock-up.*
+
 ## Where it is now
 
 - Device: DJI Goggles 3 `e3t_zv902`, firmware `01.00.1600` (build `38460`),
@@ -38,6 +46,13 @@ The black lower area is the 240-line NTSC field inside the 640×360 canvas.*
   sync LPF at 976 samples/line, finds the vertical sync and renders the field on a
   fixed grid. `--analog 5828 --frames N --std ntsc` reports
   `hsync=240 vsync=1 cvbs=1` and writes the canvas above.
+- **UI overlay path is live:** `libodji_loader.so` + all five mods load inside
+  `dji_glasses`; `display-hook` feeds the render-health counter, `sdr-view`
+  found the two 1920×1080 UI surfaces and blits the canvas
+  (`sdr-view.log`: `surfaces found: 2`, `blit seq=… surfaces=2`), and a real
+  surface dump shows the canvas over the stock UI (`docs/odji_ui_b6_5828.png`).
+  `menu-inject` only supports N3 `0900`, so on G3 `1600` open the analog menu
+  with **BACK >1.2 s**; close it to resume the live canvas.
 - **Profile caveat:** OpenDJI's G3 hook/profile was built against **`za530_pro`**.
   This unit's stock profile is **`wm1695`**, whose AP/L1C builds have different
   symbol offsets (`omc_init` is at `0x890`, not `0x898`). The current working
@@ -61,16 +76,16 @@ The black lower area is the 240-line NTSC field inside the 640×360 canvas.*
 
 ## What's left
 
-1. **Display injection** — build/deploy the OpenDJI `sdr-view` + `analog-menu`
-   mods so `sdr-canvas.bin` appears in `dji_glasses` on the goggles display.
-   The daemon-side decode is done; this is the remaining end-to-end step.
-2. **Canvas full-height blit** — the current `OSDR` canvas shows the 240-line
-   NTSC field in the upper part of the 640×360 canvas; scale it to full height
-   for the UI mod.
-3. **Transport / frame rate** — 15.36 MSPS I/Q is ~123 MB/s, USB delivers
+1. **Canvas full-height + contrast** — the current `OSDR` canvas shows the
+   240-line NTSC field in the upper part of the 640×360 canvas, and a weak VTX
+   (−55…−65 dBm) washes out the scene. Scale the field to full height and add a
+   contrast/AGC clamp for marginal signals.
+2. **Transport / frame rate** — 15.36 MSPS I/Q is ~123 MB/s, USB delivers
    ~16–20 MB/s, so the daemon gets 16 ms snatches and a PAL field (20 ms) cannot
    fit. NTSC (16.7 ms) fits almost exactly; 7.68 MSPS / int8 streaming is the
    path to smooth video.
+3. **G3 `1600` menu-inject** — `menu-inject` only knows N3 `0900`; the
+   BACK long-press works today, a native ODJI sidebar row on G3 is a UI RE task.
 4. **Native `wm1695` hook** — port the AP/L1C offsets (we have the plaintext
    dumps) so the bringup no longer has to stage `za530_pro`.
 5. **Cold-boot packaging** — keep the volatile proof-of-concept repeatable.
@@ -117,6 +132,10 @@ This breakthrough is built on other people's open work. Credit where it is due:
   IM\*H parsing and the published key list used by `imah_probe.py`.
 - **[RUB-SysSec/DroneSecurity](https://github.com/RUB-SysSec/DroneSecurity)** —
   prior art on DJI SDRH/DUML and the Sparrow generation.
+- **[tinkerglass](https://github.com/tinkerglass-org/tinkerglass)** — reference
+  for the `duss_hal_display_aquire_plane` / `push_frame` display-plane path and
+  for the on-device UI approach. No tinkerglass code is copied here; its
+  `dispout`/`ui` code is AGPL and was used as a map, not a source.
 - The `firmware_re/FINDINGS.md` work in this repo — the IM\*H/SDRH/secure-boot
   reverse engineering that established the wall and the recovery procedure.
 

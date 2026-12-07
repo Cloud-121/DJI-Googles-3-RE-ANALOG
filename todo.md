@@ -103,12 +103,12 @@ Weighted overall: **~55%** (updated 2026-12-06 session 2 — see `wifi_chip/IQ_C
 | `RXDFE` tune / scan / I/Q capture | Live, USB 3.0, 15.36 MSPS | 100 |
 | FM-CVBS decode (fixed-grid NTSC) | Clean host frame + on-device frame, OSD readable | 100 |
 | On-device clean decode / daemon | **Fixed-grid integrated**: `hsync=240 vsync=1 cvbs=1` | 90 |
-| Display injection (`sdr-view` / analog menu) | Not started | 0 |
+| Display injection (`sdr-view` / analog menu) | **UI overlay live + real surface capture** | 95 |
 | Native `wm1695` AP/L1C hook | Addresses not yet ported | 25 |
 | Cold-boot packaging | Volatile only | 0 |
-| **End-to-end analog FPV** | RF + on-device decode proven; display pending | **75** |
+| **End-to-end analog FPV** | RF + decode + on-goggles overlay proven | **90** |
 
-Weighted overall: **~75%** (updated 2026-12-07 session 3).
+Weighted overall: **~90%** (updated 2026-12-07 session 3).
 
 ---
 
@@ -443,13 +443,31 @@ Then diff against `wifi_chip/wcnmodem.bin` to spot runtime buffers.
   --std ntsc` reports `hsync=240 vsync=1 cvbs=1`; the canvas shows the scene and
   camera OSD (`docs/odji_ondevice_b6_5828.png`). The 240-line NTSC field is currently
   blitted into the upper part of the 640×360 canvas (full-height scale is a TODO).
+- **UI overlay path is live (session 3, later):** built all five mods with the
+  Docker NDK r27c image (`opendji-mods-builder`), applied the PR #4
+  `field_daemon.py` first-injection fix, and injected `libodji_loader.so` into
+  `dji_glasses`. Loader log: 5 mods loaded; `display-hook` pushes frames;
+  `sdr-view.log`: `surfaces found: 2`, `blit seq=… surfaces=2` (the two 1920×1080
+  UI dmabufs). `analog-menu` themes copied to `/data/local/tmp/odji/themes/`.
+  `menu-inject` reports “unsupported build (need 0900/29024)” on G3 `1600`, so the
+  analog menu is opened with **BACK >1.2 s** (or by touching `analog-on`); the
+  canvas pauses while the menu is open by design.
+- Current UI frame is washed out at −55…−65 dBm (weak VTX orientation); at −38 dBm
+  the scene/OSD are clear. The lower third of the canvas is the known 240-line
+  field / full-height TODO.
+- **Real on-screen proof captured:** a 1920×1080 surface dump from `dji_glasses`
+  (`docs/odji_ui_b6_5828.png`) shows the stock teal UI underneath and the ODJI
+  canvas overlay on top (`ODJI SDR B6 5828M | -62dBm | NTSC BW | H240 V1`). This
+  closes the previously unproven “canvas visible on the goggles” step. The overlay
+  is written into the two UI dmabufs by `sdr-view`; a dedicated display plane
+  (tinkerglass-style `duss_hal_display_*`) is the cleaner long-term fix.
 
 ### Next session — start here (Sparrow2 path)
-1. **Display injection:** build `mods/mods/sdr-view` + `analog-menu` (Docker NDK
-   image `opendji-mods-builder`) and inject via `field_daemon.py` so the canvas is
-   visible on the goggles. This is the last end-to-end step.
-2. **Full-height canvas blit:** scale the 240-line NTSC field to 640×360 (or draw
-   the OSD/HUD in the free area) before the UI mod consumes `sdr-canvas.bin`.
+1. **Full-height canvas + contrast:** scale the 240-line NTSC field to 640×360
+   (or draw the HUD in the free area) and add a contrast/AGC clamp for marginal
+   signals. This is the main visual-quality task.
+2. **G3 `1600` menu-inject (optional):** the BACK long-press works; a native ODJI
+   sidebar row on G3 needs the 1600 UI offsets.
 3. **Native `wm1695` port:** derive the AP symbols (from the plaintext dump) and the
    L1C Band-4/dump/RF addresses for `wm1695`; stop staging `za530_pro` on this unit.
 4. **Transport / frame rate:** evaluate 7.68 MSPS int8 streaming / `CMD_IQ_STREAM_I8`
