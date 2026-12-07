@@ -53,6 +53,11 @@ real surface dump, not a mock-up.*
   surface dump shows the canvas over the stock UI (`docs/odji_ui_b6_5828.png`).
   `menu-inject` only supports N3 `0900`, so on G3 `1600` open the analog menu
   with **BACK >1.2 s**; close it to resume the live canvas.
+- **Analog selector mod (built, untested):** `mods/mods/analog-select/analog_select.so`
+  injects an "Analog" row into the G3 switch-aircraft list (`DuStatusMenuUavSwitch`).
+  Selecting it writes `analog` to `menu.cmd` instead of changing the product type.
+  Host-side glue: `mods/host/menu_actions.py --g3 --bringup` runs the volatile
+  bringup + daemon when it sees `analog`, and `analog-off` restores digital.
 - **Profile caveat:** OpenDJI's G3 hook/profile was built against **`za530_pro`**.
   This unit's stock profile is **`wm1695`**, whose AP/L1C builds have different
   symbol offsets (`omc_init` is at `0x890`, not `0x898`). The current working
@@ -86,8 +91,11 @@ real surface dump, not a mock-up.*
    path to smooth video.
 3. **G3 `1600` menu-inject** — `menu-inject` only knows N3 `0900`; the
    BACK long-press works today, a native ODJI sidebar row on G3 is a UI RE task.
-4. **Native `wm1695` hook** — port the AP/L1C offsets (we have the plaintext
-   dumps) so the bringup no longer has to stage `za530_pro`.
+4. **Native `wm1695` hook** — the port analysis is done
+   ([`findings/sdr/g3-wm1695-1600-port.md`](firmware_re/OpenDJI/findings/sdr/g3-wm1695-1600-port.md)):
+   all AP symbols and the Band-4 tables are located, but the RXDFE dump-control
+   field offsets differ, so the hook still needs a small field-offset rewrite
+   before it can stop staging `za530_pro`.
 5. **Cold-boot packaging** — keep the volatile proof-of-concept repeatable.
 
 ## Reproduce
@@ -109,6 +117,26 @@ python3 s2_ap_bringup.py \
 adb shell '/data/local/tmp/s2_usb3_ctl tune 0x0a52'
 adb shell 'cd /data/local/tmp/odji && /data/local/tmp/s2_sdr_daemon --analog 5828 --frames 48 --std ntsc'
 ```
+
+### UI overlay (optional)
+
+```sh
+# build the loader + five mods with the NDK r27c Docker image
+cd mods && make docker
+
+# deploy + inject into dji_glasses (root shell; uses /data/local/tmp/odji)
+python3 mods/host/field_daemon.py --once \
+  --root /data/local/tmp/odji --state /data/local/tmp/odji
+
+# sdr-view needs the canvas: keep s2_sdr_daemon in --daemon mode and
+# write "set-mode analog band B ch 6 freq 5828" to analog.cmd.
+```
+
+> **Ordering note:** restarting `dji_glasses` after the volatile bringup can
+> reset the Sparrow2 hook (`s2_usb3_ctl ping` → `bulk IN rc=-71`). If that
+> happens, re-run `s2_ap_bringup.py`; the UI mods stay loaded.
+> `menu-inject` only supports N3 `0900`; on G3 `1600` hold **BACK >1.2 s** to
+> open the analog menu (short BACK presses are fine).
 
 Full working log and experiments: `todo.md`.
 Everything learned so far: `KNOWLEDGE_BASE.md` (the older WiFi-path section is §18).

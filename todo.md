@@ -424,7 +424,10 @@ Then diff against `wifi_chip/wcnmodem.bin` to spot runtime buffers.
   reading RAM over `/dev/ttyS1` (`/tmp/opencode/fw1600/plain/`).
 - **Found the profile trap:** stock profile is `wm1695` (root `ap.img`/`l1c.img`
   byte-identical to `wm1695/`), but OpenDJI's G3 hook is built for `za530_pro`.
-  `wm1695` AP `omc_init` is at `0x890` / `0x0000a38d`, not `0x898` / `0x0000a625`.
+  `wm1695` AP `omc_init` is at `0x890` / **`0x00027a21`**, not `0x898` / `0x0000a625`
+  (corrected from an earlier misread — `0xa38d` is the preceding `bsp_version_init`
+  entry). Full AP/L1C symbol + Band-4 port:
+  [`firmware_re/OpenDJI/findings/sdr/g3-wm1695-1600-port.md`](firmware_re/OpenDJI/findings/sdr/g3-wm1695-1600-port.md).
 - **Working workaround:** added `--stage-dir` / `--cpnvram` to `s2_ap_bringup.py`;
   staged the `za530_pro` image set on the `wm1695` unit. Hook PONG, post-agent PING OK,
   `2ca3:1020 @ 5000M`, `dump_dst=0x731d8000`, `rxdfetop=0xc4680000`.
@@ -452,6 +455,20 @@ Then diff against `wifi_chip/wcnmodem.bin` to spot runtime buffers.
   `menu-inject` reports “unsupported build (need 0900/29024)” on G3 `1600`, so the
   analog menu is opened with **BACK >1.2 s** (or by touching `analog-on`); the
   canvas pauses while the menu is open by design.
+- **Analog selector mod + host glue (session 3, this turn):**
+  - Created `mods/mods/analog-select/analog_select.c` + `mod.json` + `build.sh`
+    (builds `mod_analog_select.so` with Docker NDK r27c). The mod injects an
+    "Analog" row into the G3 switch-aircraft list (`DuStatusMenuUavSwitch`) using
+    three pointer patches (GOT `0x6cc0a40`, vtable `0x6c94ec0 + 0x58/+0x60`).
+    Selecting it writes `analog` to `menu.cmd` instead of changing the product
+    type. Unverified on device (needs live test).
+  - Extended `mods/host/menu_actions.py` with `--g3 --bringup`: when `analog` is
+    seen in `menu.cmd`, it runs the volatile G3 bringup (if the hook is down) +
+    starts `s2_sdr_daemon` + tunes B6 5828 + arms `analog-on`. `analog-off`
+    writes `set-mode digital` + removes `analog-on`. Added `--no-bringup` and
+    extended the self-test to cover the G3 path.
+  - This closes the loop: selector row → `menu.cmd` "analog" → host watcher →
+    hook + daemon + tune + analog menu opens → canvas renders.
 - Current UI frame is washed out at −55…−65 dBm (weak VTX orientation); at −38 dBm
   the scene/OSD are clear. The lower third of the canvas is the known 240-line
   field / full-height TODO.
@@ -463,16 +480,24 @@ Then diff against `wifi_chip/wcnmodem.bin` to spot runtime buffers.
   (tinkerglass-style `duss_hal_display_*`) is the cleaner long-term fix.
 
 ### Next session — start here (Sparrow2 path)
-1. **Full-height canvas + contrast:** scale the 240-line NTSC field to 640×360
+1. **Stop the L1C idle search (critical path for smooth video):** the handover
+   doc's gate B (patch the re-scan store to be flag-conditional) is the right
+   approach. L1C plaintext is dumped; find the store into `g_link_ctx` scan
+   slots from the re-scan path. Opus subagent is on it.
+2. **Live-test the analog selector mod:** deploy `mod_analog_select.so` + enable
+   flag, restart UI, verify the "Analog" row appears in the switch-aircraft popup,
+   select it, confirm `menu.cmd` gets "analog" and the host watcher runs the
+   bringup + daemon + tune. Watch for GC/crash issues with the locked row.
+3. **Full-height canvas + contrast:** scale the 240-line NTSC field to 640×360
    (or draw the HUD in the free area) and add a contrast/AGC clamp for marginal
    signals. This is the main visual-quality task.
-2. **G3 `1600` menu-inject (optional):** the BACK long-press works; a native ODJI
+4. **G3 `1600` menu-inject (optional):** the BACK long-press works; a native ODJI
    sidebar row on G3 needs the 1600 UI offsets.
-3. **Native `wm1695` port:** derive the AP symbols (from the plaintext dump) and the
+5. **Native `wm1695` port:** derive the AP symbols (from the plaintext dump) and the
    L1C Band-4/dump/RF addresses for `wm1695`; stop staging `za530_pro` on this unit.
-4. **Transport / frame rate:** evaluate 7.68 MSPS int8 streaming / `CMD_IQ_STREAM_I8`
+6. **Transport / frame rate:** evaluate 7.68 MSPS int8 streaming / `CMD_IQ_STREAM_I8`
    and `CMD_STREAM_RAW` pacing for a smoother picture.
-5. **Cold-boot packaging:** keep the volatile proof repeatable; do not write flash.
+7. **Cold-boot packaging:** keep the volatile proof repeatable; do not write flash.
 
 ### Older next session (WiFi fallback, kept for history)
 1. **Capture trigger via firmware command (preferred):** trace `freqDetect 0x1C868E` callers
