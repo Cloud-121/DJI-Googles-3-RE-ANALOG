@@ -11,6 +11,13 @@ Sparrow2 RXDFE I/Q. The camera OSD (`BATT < FULL`, voltage/current, `HOR`) is vi
 Captured at −38 dBm with the VTX on the bench; this is a raw decoded field, not a
 composite or a screenshot.*
 
+![On-device fixed-grid decode from the ODJI SDR daemon](docs/odji_ondevice_b6_5828.png)
+
+*The same VTX decoded **on the goggles' E3T CPU** by the fixed-grid NTSC path in
+`s2_sdr_daemon`: `ANALOG RX OK freq=5828 nf=0x0a52 sig=-38dBm hsync=240 vsync=1 cvbs=1`.
+The HUD is the daemon's `OSDR` canvas; the scene and camera OSD are the live decode.
+The black lower area is the 240-line NTSC field inside the 640×360 canvas.*
+
 ## Where it is now
 
 - Device: DJI Goggles 3 `e3t_zv902`, firmware `01.00.1600` (build `38460`),
@@ -27,6 +34,10 @@ composite or a screenshot.*
 - I/Q: `RXDFE` → SHARERAM `0x731d8000`; `CMD_IQ_CAPTURE` gives 16 ms of
   single-antenna un-duplicated 15.36 MSPS I/Q. USB 3.0 bulk measured at
   **~16–20 MB/s** on this unit.
+- **On-device fixed-grid NTSC decode is live:** `s2_sdr_daemon` folds the 450 kHz
+  sync LPF at 976 samples/line, finds the vertical sync and renders the field on a
+  fixed grid. `--analog 5828 --frames N --std ntsc` reports
+  `hsync=240 vsync=1 cvbs=1` and writes the canvas above.
 - **Profile caveat:** OpenDJI's G3 hook/profile was built against **`za530_pro`**.
   This unit's stock profile is **`wm1695`**, whose AP/L1C builds have different
   symbol offsets (`omc_init` is at `0x890`, not `0x898`). The current working
@@ -50,16 +61,16 @@ composite or a screenshot.*
 
 ## What's left
 
-1. **Move the fixed-grid NTSC decoder into `s2_sdr_daemon`** — the current
-   per-sample sync slicer tears on this live signal; the batch decoder in
-   `fm_cvbs_demod.c` uses a folded 976-sample line grid and already produces the
-   frame above. This is the next code change.
-2. **Transport / frame rate** — 15.36 MSPS I/Q is ~123 MB/s, USB delivers
+1. **Display injection** — build/deploy the OpenDJI `sdr-view` + `analog-menu`
+   mods so `sdr-canvas.bin` appears in `dji_glasses` on the goggles display.
+   The daemon-side decode is done; this is the remaining end-to-end step.
+2. **Canvas full-height blit** — the current `OSDR` canvas shows the 240-line
+   NTSC field in the upper part of the 640×360 canvas; scale it to full height
+   for the UI mod.
+3. **Transport / frame rate** — 15.36 MSPS I/Q is ~123 MB/s, USB delivers
    ~16–20 MB/s, so the daemon gets 16 ms snatches and a PAL field (20 ms) cannot
    fit. NTSC (16.7 ms) fits almost exactly; 7.68 MSPS / int8 streaming is the
    path to smooth video.
-3. **Display injection** — build/deploy the OpenDJI `sdr-view` + `analog-menu`
-   mods so `sdr-canvas.bin` appears in `dji_glasses` on the goggles display.
 4. **Native `wm1695` hook** — port the AP/L1C offsets (we have the plaintext
    dumps) so the bringup no longer has to stage `za530_pro`.
 5. **Cold-boot packaging** — keep the volatile proof-of-concept repeatable.
@@ -108,6 +119,18 @@ This breakthrough is built on other people's open work. Credit where it is due:
   prior art on DJI SDRH/DUML and the Sparrow generation.
 - The `firmware_re/FINDINGS.md` work in this repo — the IM\*H/SDRH/secure-boot
   reverse engineering that established the wall and the recovery procedure.
+
+Local changes on top of the OpenDJI clone (kept in `firmware_re/OpenDJI/`):
+
+- `sdr/s2_ap_bringup.py` — `--stage-dir` / `--cpnvram` so a profile other than
+  the root copy can be staged (needed for `wm1695` ↔ `za530_pro`).
+- `sdr/s2_sdr_daemon.c` — `--std ntsc|pal`, `--grid/--no-grid`,
+  `--invert/--no-invert`; fixed-grid analog path and this VTX's inverted-FM
+  default.
+- `sdr/fm_cvbs_demod.c` — `fm_cvbs_decode_fixed_grid()` (folded 976/983-sample
+  line grid, vertical-sync field start, luma render).
+- `sdr/build.sh` — `-fuse-ld=lld` for the freestanding aarch64 host tools on
+  this Arch box.
 
 DJI, Goggles 3, O4 and Sparrow2 are trademarks of DJI. This project is
 unaffiliated, receive-only, and intended for personally owned hardware,

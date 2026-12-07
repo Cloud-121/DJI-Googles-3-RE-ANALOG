@@ -101,14 +101,14 @@ Weighted overall: **~55%** (updated 2026-12-06 session 2 — see `wifi_chip/IQ_C
 | 1600 plaintext AP / L1C dumps | `wm1695` AP+L1C + `za530_pro` set | 100 |
 | Profile handling (`wm1695` vs `za530_pro`) | `--stage-dir` workaround proven; native port pending | 80 |
 | `RXDFE` tune / scan / I/Q capture | Live, USB 3.0, 15.36 MSPS | 100 |
-| FM-CVBS decode (fixed-grid NTSC) | Clean host frame, OSD readable | 90 |
-| On-device clean decode / daemon | Fixed-grid integration in progress | 25 |
+| FM-CVBS decode (fixed-grid NTSC) | Clean host frame + on-device frame, OSD readable | 100 |
+| On-device clean decode / daemon | **Fixed-grid integrated**: `hsync=240 vsync=1 cvbs=1` | 90 |
 | Display injection (`sdr-view` / analog menu) | Not started | 0 |
 | Native `wm1695` AP/L1C hook | Addresses not yet ported | 25 |
 | Cold-boot packaging | Volatile only | 0 |
-| **End-to-end analog FPV** | RF + decode proven; on-device display pending | **65** |
+| **End-to-end analog FPV** | RF + on-device decode proven; display pending | **75** |
 
-Weighted overall: **~70%** (updated 2026-12-07 session 3).
+Weighted overall: **~75%** (updated 2026-12-07 session 3).
 
 ---
 
@@ -435,16 +435,21 @@ Then diff against `wifi_chip/wcnmodem.bin` to spot runtime buffers.
 - **Transport reality:** USB 3.0 bulk ~16–20 MB/s; 15.36 MSPS 8-byte I/Q is ~123 MB/s,
   so the daemon captures 16 ms and drops gaps. NTSC (16.7 ms) almost fits; PAL (20 ms)
   does not. 7.68 MSPS / int8 streaming is the route to smooth video.
-- Added `--std ntsc|pal` to `s2_sdr_daemon` (local change); fixed-grid decoder work
-  in `firmware_re/OpenDJI/sdr/fm_cvbs_demod.c` is the current task.
+- Added `--std ntsc|pal`, `--grid/--no-grid`, `--invert/--no-invert` to
+  `s2_sdr_daemon`. `fm_cvbs_decode_fixed_grid()` in `fm_cvbs_demod.c` folds the
+  450 kHz sync LPF at the line period, finds the vertical-sync pulse, and renders
+  the field on a fixed grid.
+- **Fixed-grid decode is live on-device:** `s2_sdr_daemon --analog 5828 --frames 24
+  --std ntsc` reports `hsync=240 vsync=1 cvbs=1`; the canvas shows the scene and
+  camera OSD (`docs/odji_ondevice_b6_5828.png`). The 240-line NTSC field is currently
+  blitted into the upper part of the 640×360 canvas (full-height scale is a TODO).
 
 ### Next session — start here (Sparrow2 path)
-1. **Fixed-grid decoder into `s2_sdr_daemon`:** use the 976-sample line grid and
-   folded-sync phase that produced `docs/vtx_b6_5828_ntsc.png`; render clean NTSC
-   frames from `CMD_IQ_CAPTURE` chunks.
-2. **Display injection:** build `mods/mods/sdr-view` + `analog-menu` (Docker NDK
+1. **Display injection:** build `mods/mods/sdr-view` + `analog-menu` (Docker NDK
    image `opendji-mods-builder`) and inject via `field_daemon.py` so the canvas is
-   visible on the goggles.
+   visible on the goggles. This is the last end-to-end step.
+2. **Full-height canvas blit:** scale the 240-line NTSC field to 640×360 (or draw
+   the OSD/HUD in the free area) before the UI mod consumes `sdr-canvas.bin`.
 3. **Native `wm1695` port:** derive the AP symbols (from the plaintext dump) and the
    L1C Band-4/dump/RF addresses for `wm1695`; stop staging `za530_pro` on this unit.
 4. **Transport / frame rate:** evaluate 7.68 MSPS int8 streaming / `CMD_IQ_STREAM_I8`
