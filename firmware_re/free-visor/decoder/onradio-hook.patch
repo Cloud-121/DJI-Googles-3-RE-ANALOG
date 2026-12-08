@@ -1,0 +1,257 @@
+diff --git a/sdr/s2_ap_bringup.py b/sdr/s2_ap_bringup.py
+index 5572bfc..55bde34 100644
+--- a/sdr/s2_ap_bringup.py
++++ b/sdr/s2_ap_bringup.py
+@@ -21,6 +21,7 @@ strictly read-only.
+ from __future__ import annotations
+ 
+ import argparse
++import os
+ import posixpath
+ import subprocess
+ import sys
+@@ -514,6 +515,9 @@ def main() -> int:
+     ap.add_argument("--preflight-only", action="store_true",
+                     help="Run read-only profile + SHA-256 preflight and exit without touching gpio0")
+     ap.add_argument("--selftest", action="store_true", help="Run offline unit tests (no ADB/device)")
++    ap.add_argument("--onradio", action="store_true",
++                    help="Push the on-radio-demod hook blob (s2_ap_hook_g3.onradio.bin, CMD_FM_DEMOD) instead of "
++                         "s2_ap_hook_g3.bin. Same as env ODJI_HOOK=onradio. Default: unchanged (old blob). G3 only.")
+     args = ap.parse_args()
+ 
+     if args.selftest:
+@@ -547,6 +551,12 @@ def main() -> int:
+ 
+     prof = PROFILES[product]
+     hook_bin: Path = prof["hook_bin"]
++    if args.onradio or os.environ.get("ODJI_HOOK") == "onradio":
++        if product != "e3t_zv902":
++            print("ERROR: --onradio blob exists for Goggles 3 (e3t_zv902) only", file=sys.stderr)
++            return 1
++        hook_bin = ROOT / "s2_ap_hook_g3.onradio.bin"
++        print(f"[*] OPT-IN on-radio hook blob: {hook_bin.name}", flush=True)
+     if not hook_bin.exists() or not USB3_CTL.exists():
+         print("ERROR: Run sdr/build.sh first!", file=sys.stderr)
+         return 1
+diff --git a/sdr/s2_ap_hook.c b/sdr/s2_ap_hook.c
+index 42f84c0..3e96d65 100644
+--- a/sdr/s2_ap_hook.c
++++ b/sdr/s2_ap_hook.c
+@@ -13,6 +13,7 @@
+ #include <stdint.h>
+ #include <stddef.h>
+ #include "s2_addr_guard.h"
++#include "s2_fm_disc.h"
+ 
+ typedef int      (*omc_init_fn)(void);
+ typedef void     (*ap_log_fn)(int level, const char *fmt, ...);
+@@ -80,6 +81,8 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
+ #define CMD_IQ_STREAM_I8      12u
+ #define CMD_IQ_STREAM_RAW     13u
+ #define CMD_RESTORE_DIGITAL   14u
++/* 16: capture + FM demod on the M7, int8 baseband out (idea: SlayMedia/OpenDJI 6e7d941, MIT) */
++#define CMD_FM_DEMOD          16u
+ 
+ /* Optional flag in CMD_IQ_CAPTURE a3 (sf_count): wait for active 5.8G window before full capture */
+ #define IQ_FLAG_WAIT_ACTIVE   0x80000000u
+@@ -624,6 +627,111 @@ static uint32_t run_iq_capture(uint32_t cfg, uint32_t len, uint32_t ant_mask, ui
+     return run_iq_capture_once(cfg, len, ant_mask, sf_count, timeout_ms, out_st);
+ }
+ 
++/* CMD_FM_DEMOD (16): capture exactly like CMD_IQ_CAPTURE, then FM-demodulate on the
++ * Cortex-M7 and send int8 baseband (64 counts/rad, see s2_fm_disc.h) instead of the
++ * raw 8 B/sample I/Q. Idea and command number: SlayMedia/OpenDJI 6e7d941 (MIT);
++ * this is a rewrite that matches the daemon's fix6 processing (slot auto-pick, DC
++ * removal, buffer-index skip, wrap seam, RF rms) so the output equals the float path.
++ *   a0 cap_bytes (0 = 0x1e0000)   a1 ant_mask (4/8, as CMD_IQ_CAPTURE a2)
++ *   a2 skip_pairs: buffer pairs [0..skip) are not demodulated (fix6 start-up blanking)
++ *   a3 sf_arg as CMD_IQ_CAPTURE a3 (IQ_FLAG_WAIT_ACTIVE | 0xffff); bit 30 = plain reads
++ * Reply: odji_rsp{magic, cmd, st (as CMD_IQ_CAPTURE), len = 16 + nA + nB}
++ *   16-byte info: rms2_x10, rms3_x10, slot used (0/1), nA (bytes of the first segment)
++ *   then segment A (time order: [max(wrap,skip)..n)) and segment B ([skip..wrap), only if
++ *   the ring wrapped). The daemon must call fm_cvbs_discontinuity() between A and B.
++ *   If the chosen slot's rms_x10 < 80 no baseband is sent (nA = 0): the daemon would not
++ *   demodulate it either (and the M7 saves ~25 ms). Only RAM-writes: g_stream_buf. */
++#define FMD_INFO_BYTES 16u
++#define FMD_CHUNK      32768u
++static void run_fm_demod_cmd(void *dev, uint32_t cap_bytes, uint32_t ant_mask,
++                             uint32_t skip_pairs, uint32_t sf_arg)
++{
++    if (cap_bytes == 0u || cap_bytes > IQ_DUMP_MAX) cap_bytes = 0x001e0000u;
++    cap_bytes &= ~7u;
++    if (ant_mask != 0x08u) ant_mask = 0x04u;
++    sf_arg &= ~0x40000000u;
++    uint32_t st = 0u;
++    run_iq_capture(0x00103100u, cap_bytes, ant_mask, sf_arg, 500u, &st);
++
++    uint32_t npairs = cap_bytes / 8u;
++    uint32_t wrap = 0u;
++    if ((st & 1u) != 0u && st > IQ_DUMP_DST) {
++        uint32_t off = (st - IQ_DUMP_DST) & ~7u;
++        if (off != 0u && off < cap_bytes) wrap = off / 8u;
++    } else if (st >= IQ_DUMP_DST && st < IQ_DUMP_DST + cap_bytes) {
++        npairs = ((st - IQ_DUMP_DST) & ~7u) / 8u;      /* timed out: only the valid part */
++    }
++    const volatile uint32_t *p = (const volatile uint32_t *)(uintptr_t)IQ_DUMP_DST;
++
++    /* rms + DC of both slots from 1024 strided pairs (same as daemon process_iq_frame) */
++    int32_t sm[4];
++    sm[0] = 0; sm[1] = 0; sm[2] = 0; sm[3] = 0;
++    const uint32_t nm = 1024u;           /* power of two: shifts only, no 64-bit divide (no libgcc) */
++    uint32_t stride = npairs / nm;
++    if (stride == 0u) stride = 1u;
++    if (npairs < nm) npairs = 0u;        /* too short to measure: treated as no signal below */
++    for (uint32_t k = 0; k < nm && npairs; k++) {
++        uint32_t w0 = p[2u * k * stride], w1 = p[2u * k * stride + 1u];
++        sm[0] += (int16_t)(w0 & 0xffffu); sm[1] += (int16_t)(w0 >> 16);
++        sm[2] += (int16_t)(w1 & 0xffffu); sm[3] += (int16_t)(w1 >> 16);
++    }
++    int32_t dc[4];
++    for (int i = 0; i < 4; i++) dc[i] = sm[i] >> 10;
++    uint64_t e0 = 0u, e1 = 0u;
++    for (uint32_t k = 0; k < nm && npairs; k++) {
++        uint32_t w0 = p[2u * k * stride], w1 = p[2u * k * stride + 1u];
++        int32_t a = (int16_t)(w0 & 0xffffu) - dc[0], b = (int16_t)(w0 >> 16) - dc[1];
++        int32_t c = (int16_t)(w1 & 0xffffu) - dc[2], d = (int16_t)(w1 >> 16) - dc[3];
++        e0 += (uint32_t)(a * a + b * b);
++        e1 += (uint32_t)(c * c + d * d);
++    }
++    uint32_t ms0 = (uint32_t)(e0 >> 10), ms1 = (uint32_t)(e1 >> 10);
++    if (ms0 > 40000000u) ms0 = 40000000u;
++    if (ms1 > 40000000u) ms1 = 40000000u;
++    uint32_t rms[2] = { isqrt32(ms0 * 100u), isqrt32(ms1 * 100u) };
++    uint32_t slot = (rms[1] > rms[0]) ? 1u : 0u;
++
++    uint32_t sk = skip_pairs < npairs ? skip_pairs : 0u;
++    uint32_t a_start, a_cnt, b_start = sk, b_cnt = 0u;
++    if (wrap > 0u && wrap < npairs) {
++        a_start = wrap > sk ? wrap : sk;
++        a_cnt   = npairs - a_start;
++        b_cnt   = wrap > sk ? wrap - sk : 0u;
++    } else {
++        a_start = sk;
++        a_cnt   = npairs - sk;
++    }
++    if (rms[slot] < 80u) { a_cnt = 0u; b_cnt = 0u; }
++
++    struct odji_rsp hdr = { ODJI_MAGIC, CMD_FM_DEMOD, st, FMD_INFO_BYTES + a_cnt + b_cnt };
++    if (usb_send_all(dev, (const uint8_t *)&hdr, sizeof(hdr)) < 0) return;
++
++    uint32_t info[4] = { rms[0], rms[1], slot, a_cnt };
++    uint8_t *out = g_stream_buf;
++    uint32_t pre = FMD_INFO_BYTES;
++    for (uint32_t i = 0; i < 4u; i++) {
++        out[4u*i]   = (uint8_t)info[i];         out[4u*i+1] = (uint8_t)(info[i] >> 8);
++        out[4u*i+2] = (uint8_t)(info[i] >> 16); out[4u*i+3] = (uint8_t)(info[i] >> 24);
++    }
++    uint32_t seg_start[2] = { a_start, b_start };
++    uint32_t seg_cnt[2]   = { a_cnt, b_cnt };
++    for (uint32_t sg = 0; sg < 2u; sg++) {
++        int32_t pi = 0, pq = 0;
++        int have_prev = 0;               /* each segment starts fresh: no phase step across the seam */
++        for (uint32_t done = 0u; done < seg_cnt[sg]; ) {
++            uint32_t n = seg_cnt[sg] - done;
++            if (n > FMD_CHUNK - FMD_INFO_BYTES) n = FMD_CHUNK - FMD_INFO_BYTES;
++            fmd_run(p, npairs, (seg_start[sg] + done) % npairs, n, slot,
++                    dc[2u * slot], dc[2u * slot + 1u], &pi, &pq, &have_prev,
++                    (int8_t *)(out + pre));
++            if (usb_send_all(dev, out, pre + n) < 0) return;
++            pre = 0u;                    /* info went out with the first chunk */
++            done += n;
++        }
++    }
++    if (pre != 0u) usb_send_all(dev, out, pre);   /* no baseband at all: info only */
++}
++
+ static void odji_sdr_task(void *arg)
+ {
+     (void)arg;
+@@ -729,6 +837,10 @@ static void odji_sdr_task(void *arg)
+             send_rsp(opened, CMD_IQ_CAPTURE, st, (const void *)(uintptr_t)IQ_DUMP_DST, cap_len);
+             break;
+         }
++        case CMD_FM_DEMOD: {
++            run_fm_demod_cmd(opened, req->a0, req->a1, req->a2, req->a3);
++            break;
++        }
+         case CMD_BENCH_TX: {
+             uint32_t total = req->a0 ? req->a0 : 0x00400000u;
+             uint32_t src   = req->a1 ? req->a1 : IQ_DUMP_DST;
+diff --git a/sdr/s2_fm_disc.h b/sdr/s2_fm_disc.h
+new file mode 100644
+index 0000000..85e48f4
+--- /dev/null
++++ b/sdr/s2_fm_disc.h
+@@ -0,0 +1,72 @@
++/*
++ * s2_fm_disc.h - integer FM discriminator for the Sparrow2 AP Cortex-M7 hook.
++ *
++ * Original idea and command numbers (CMD_FM_DEMOD) come from SlayMedia/OpenDJI,
++ * branch feat/sdr-safety-guards, commits 6e7d941 / 7f7c9fd (MIT, upstream PR #11).
++ * This file is a rewrite: true angle (not sin), Q15 fixed point, host-testable.
++ * SPDX-License-Identifier: MIT
++ *
++ * Output unit: FMD_COUNTS_PER_RAD (64) int8 counts per radian of phase step per
++ * input sample (127 = 1.98 rad = 4.8 MHz at 15.36 MSPS). The daemon side
++ * (fm_cvbs_process_bb8) divides by the same constant, so its level equals the
++ * float atan2 path of fm_cvbs_process_i16_strided().
++ * The polynomial is the one of fast_atan2f() in fm_cvbs_demod.c (error < 0.004 rad).
++ * No libgcc needed: only 32-bit multiply/divide (hardware sdiv on Cortex-M7).
++ */
++#ifndef S2_FM_DISC_H
++#define S2_FM_DISC_H
++#include <stdint.h>
++
++#define FMD_COUNTS_PER_RAD 64
++
++/* atan2(y, x) in radians * 64, rounded, clipped to [-127, 127]. y, x: |.| < 2^30. */
++static inline int32_t fmd_atan2_q6(int32_t y, int32_t x)
++{
++    uint32_t ax = (uint32_t)(x < 0 ? -x : x);
++    uint32_t ay = (uint32_t)(y < 0 ? -y : y);
++    uint32_t mn = ax < ay ? ax : ay;
++    uint32_t mx = ax < ay ? ay : ax;
++    if (mx < 2u) return 0;                         /* no signal: no phase step */
++    int bits = 32 - __builtin_clz(mx);
++    if (bits > 16) { mn >>= (bits - 16); mx >>= (bits - 16); }
++    int32_t a = (int32_t)((mn << 15) / mx);        /* Q15, 0..32768 */
++    int32_t s = (a * a) >> 15;
++    int32_t t = ((-1524 * s) >> 15) + 5220;        /* -0.0465, 0.1593 */
++    t = ((t * s) >> 15) - 10736;                   /* -0.3276 */
++    t = (t * s) >> 15;
++    int32_t r = a + ((t * a) >> 15);               /* atan(a), Q15 rad, <= 25736 */
++    if (ay > ax) r = 51472 - r;                    /* pi/2 */
++    if (x < 0)   r = 102944 - r;                   /* pi */
++    if (y < 0)   r = -r;
++    r = (r * FMD_COUNTS_PER_RAD + 16384) >> 15;
++    if (r > 127) r = 127;
++    if (r < -127) r = -127;
++    return r;
++}
++
++/* Demodulate `count` consecutive samples of one slot (word `slot` of every
++ * 8-byte pair, ring wraps at ring_pairs) starting at pair index `start`.
++ * dc_i/dc_q are subtracted first. pi and pq carry the previous sample; when
++ * *have_prev == 0 the first output is 0 and the state is primed from it
++ * (segment start, nothing to differentiate against). */
++static inline void fmd_run(const volatile uint32_t *src, uint32_t ring_pairs,
++                           uint32_t start, uint32_t count, uint32_t slot,
++                           int32_t dc_i, int32_t dc_q,
++                           int32_t *pi, int32_t *pq, int *have_prev, int8_t *dst)
++{
++    int32_t qi = *pi, qq = *pq;
++    uint32_t idx = start;
++    for (uint32_t k = 0; k < count; k++) {
++        uint32_t w = src[2u * idx + slot];
++        int32_t ci = (int32_t)(int16_t)(w & 0xffffu) - dc_i;
++        int32_t cq = (int32_t)(int16_t)(w >> 16) - dc_q;
++        if (++idx >= ring_pairs) idx = 0u;
++        if (!*have_prev) { qi = ci; qq = cq; *have_prev = 1; dst[k] = 0; continue; }
++        int32_t cross = ((qi * cq) >> 1) - ((qq * ci) >> 1);   /* >>1: no s32 overflow */
++        int32_t dot   = ((qi * ci) >> 1) + ((qq * cq) >> 1);
++        dst[k] = (int8_t)fmd_atan2_q6(cross, dot);
++        qi = ci; qq = cq;
++    }
++    *pi = qi; *pq = qq;
++}
++#endif

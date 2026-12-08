@@ -1,0 +1,17 @@
+RESULT w2g1 11.19 seq/s
+TIMING fix12 windows=20 us_avg: period=98007 cap_step=82965 req_send=82 hdr_wait=39587 t_req_hdr=40124 gate=1 payload=43870 presend=97 join_wait=2 post_join=9486 sleep=0 probe=9176 job=60380 demod=38574 reply_bytes=154691 presend_used=20/20 hit_total=553 miss_total=6 win_units=30 presend_on=1 sleep_radio_ms=0 workers=2 job_t0=58622 job_t1=62137 job_t2=0 jobs_t0=10 jobs_t1=10 jobs_t2=0 join_blocked=41 slot_busy=0
+STATUS link=0 color_locked=1 demod=radio demod_radio_frames=270 demod_radio_locked=217
+TIMEX cap_step=82965 t_req_hdr=40124 gate=1 payload=43870 join_wait=2 job=60380 demod=38574 reply_bytes=154691 workers=2
+RESULT w2g0 16.43 seq/s
+TIMING fix12 windows=20 us_avg: period=58600 cap_step=20275 req_send=156 hdr_wait=12156 t_req_hdr=18301 gate=0 payload=12213 presend=160 join_wait=6669 post_join=32126 sleep=1 probe=31979 job=49867 demod=24226 reply_bytes=97705 presend_used=20/20 hit_total=986 miss_total=13 win_units=30 presend_on=1 sleep_radio_ms=0 workers=2 job_t0=52906 job_t1=46828 job_t2=0 jobs_t0=10 jobs_t1=10 jobs_t2=0 join_blocked=326 slot_busy=0
+STATUS link=1 color_locked=1 demod=radio demod_radio_frames=714 demod_radio_locked=454
+TIMEX cap_step=20275 t_req_hdr=18301 gate=0 payload=12213 join_wait=6669 job=49867 demod=24226 reply_bytes=97705 workers=2
+RESULT w3g0 17.64 seq/s
+TIMING fix12 windows=20 us_avg: period=56189 cap_step=14855 req_send=78 hdr_wait=13990 t_req_hdr=16964 gate=0 payload=5369 presend=83 join_wait=4354 post_join=35326 sleep=0 probe=35171 job=61031 demod=15623 reply_bytes=73283 presend_used=20/20 hit_total=1458 miss_total=21 win_units=30 presend_on=1 sleep_radio_ms=0 workers=3 job_t0=63721 job_t1=62983 job_t2=56670 jobs_t0=7 jobs_t1=6 jobs_t2=7 join_blocked=642 slot_busy=0
+STATUS link=1 color_locked=1 demod=radio demod_radio_frames=1189 demod_radio_locked=651
+TIMEX cap_step=14855 t_req_hdr=16964 gate=0 payload=5369 join_wait=4354 job=61031 demod=15623 reply_bytes=73283 workers=3
+RESULT w3g1 11.24 seq/s
+TIMING fix12 windows=20 us_avg: period=88096 cap_step=76713 req_send=77 hdr_wait=36443 t_req_hdr=36923 gate=1 payload=40725 presend=82 join_wait=1 post_join=6969 sleep=1 probe=6789 job=55968 demod=33247 reply_bytes=138409 presend_used=20/20 hit_total=1757 miss_total=22 win_units=30 presend_on=1 sleep_radio_ms=0 workers=3 job_t0=46890 job_t1=56039 job_t2=66476 jobs_t0=7 jobs_t1=7 jobs_t2=6 join_blocked=649 slot_busy=0
+STATUS link=1 color_locked=1 demod=radio demod_radio_frames=1490 demod_radio_locked=902
+TIMEX cap_step=76713 t_req_hdr=36923 gate=1 payload=40725 join_wait=1 job=55968 demod=33247 reply_bytes=138409 workers=3
+LOG s2_sdr_daemon v2 online (Sparrow2 USB3 5GHz SDR <-> ODJI analog-menu)

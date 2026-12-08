@@ -1,0 +1,41 @@
+--- a/sdr/s2_ap_bringup.py
++++ b/sdr/s2_ap_bringup.py
+@@ -638,6 +638,38 @@
+             for paddr, pval in prof["l1c_band4_patches"]:
+                 lk_cmd(f"mw 0x{paddr:x} 0x{pval:08x}", wait=0.05)
+             print("[+] L1C Band 4 expanded to full 5470.5..5969.5 MHz (NF 0x08ec..0x0adf)", flush=True)
++            # TEST (2026-12-08): blank the one "bl 0x71004dfe" retune call at 0x7103012e (two Thumb NOPs).
++            # RAM only; power cycle or the normal s2_ap_bringup.py undoes it. fw 01.00.1600 L1C only.
++            def gate_read() -> dict:
++                # LK "dw addr N": N is a byte count; lines look like "0x71030120: w w w w"
++                import re
++                console.sync_prompt()
++                out, words, t0 = lk_cmd("dw 0x71030120 32"), {}, time.time()
++                while time.time() - t0 < 3.0:
++                    for base, rest in re.findall(r"0x([0-9a-f]{8}):((?:[ \t]+[0-9a-f]{8})+)", out.lower()):
++                        for i, w in enumerate(rest.split()):
++                            words[int(base, 16) + 4 * i] = w
++                    if 0x71030130 in words:
++                        break
++                    out += console.drain(0.3).decode("latin1", errors="replace")
++                return words
++
++            def gate_is(words, w12c, w130) -> bool:
++                want = {0x71030124: "46282106", 0x71030128: "f811f7fb", 0x7103012C: w12c, 0x71030130: w130}
++                return all(words.get(a) == w for a, w in want.items())
++
++            def show(words) -> str:
++                return " ".join(f"{a:08x}={w}" for a, w in sorted(words.items()))
++
++            pre_gate = gate_read()
++            if gate_is(pre_gate, "f7d44620", "4628fe66"):
++                lk_cmd("mw 0x7103012c 0xbf004620", wait=0.05)
++                lk_cmd("mw 0x71030130 0x4628bf00", wait=0.05)
++                post_gate = gate_read()
++                ok = gate_is(post_gate, "bf004620", "4628bf00")
++                print(f"[{'+' if ok else '!'}] GATE PATCH {'VERIFIED' if ok else 'READBACK BAD'}: {show(post_gate)}", flush=True)
++            else:
++                print(f"[!] GATE PATCH SKIPPED, old words not found: {show(pre_gate)}", flush=True)
+         else:
+             print(f"[!] L1C 0x{l1c_check:x} mismatch (skipping band expansion): {pre_l1c}", flush=True)
+ 

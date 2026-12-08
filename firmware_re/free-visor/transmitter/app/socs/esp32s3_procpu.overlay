@@ -1,0 +1,5 @@
+/* N16R8 board: 8 MB octal PSRAM. The generic esp32s3_devkitc dts leaves the size at 0, which
+ * overflows "External SPIRAM" at link time with CONFIG_ESP_SPIRAM=y. */
+&psram0 {
+	size = <0x800000>;
+};

@@ -1,0 +1,1240 @@
+diff -ruN a/sdr/fm_cvbs_demod.c b/sdr/fm_cvbs_demod.c
+--- a/sdr/fm_cvbs_demod.c	2026-01-01 00:00:00.000000000 -0800
++++ b/sdr/fm_cvbs_demod.c	2026-01-01 00:00:00.000000000 -0800
+@@ -93,20 +93,58 @@
+     d->level_init    =  0.0f;
+     d->line_pos      =  0.0f;
+     d->cur_line      =  0;
++    d->vi_hold = 0.0f; d->vi_relax = 0; d->vbi_lines_blanked = 0;
+     d->pal_v_sign    =  1;
+     d->pal_prev_line = -10;
+ }
+ 
+ /* Render one completed scanline from d->line_buf[0 .. d->line_len-1] into d->fb */
++void fm_cvbs_discontinuity(fm_cvbs_demod_t *d)
++{
++    d->cur_line = -1000;        /* unplaced: lines are staged, then placed backwards from the next V-sync */
++    d->stage_n = 0;
++    d->bp_valid = 0; d->bp_latched = 0; d->lowrun = 0;   /* fix5: no half-line pulse train carries across a capture gap */
++    d->vsync_cooldown = 0;
++    d->vi_hold = 0.0f;
++    d->resync = 1;              /* first H-sync edge after the jump re-phases the line unconditionally */
++    d->vi_relax = 1;            /* first H-sync after the jump is accepted at any phase */
++    d->in_sync = 0; d->sync_run = 0; d->sync_int = 0.0f;
++    d->line_len = 0; d->line_pos = 0.0f;
++    d->prev_i = 0; d->prev_q = 0;
++}
++
++#define CK_MIN_AMP2 0.0012f  /* absolute floor on burst power (amp^2, 100 IRE = 1.0) */
++#define CK_SNR_K    6.0f     /* burst power must exceed K x off-frequency noise power */
++#define CK_MAX      16.0f
++#define CK_GAIN_MAX 8.0f     /* was 3.8: a +-5 MHz radio leaves ~0.56x burst amplitude */
++
+ static void decode_scanline(fm_cvbs_demod_t *d)
+ {
+     const int is_pal       = (d->detected_std == CVBS_STD_PAL);
++    /* cur_line 0 = first broad pulse (field line 4 NTSC / line 1 PAL). Measured in sim (interlaced input, il=1): after
++     * the vertical interval cur_line = field line - 3 (NTSC), so 20 -> first drawn row = field line 23: skips VBI,
++     * line 21 (closed caption) and line 22; rows 0..239 = lines 23..262. PAL: 23 -> line 24 (active starts 23). */
+     const int first_active = is_pal ? 23 : 20;
+     const int active_h     = is_pal ? 288 : 240;
+     d->out_h = active_h;
+ 
+     int y = d->cur_line - first_active;
+-    if (y < 0 || y >= active_h || d->line_len < 64) return;
++    uint32_t *dst;
++    if (d->cur_line < 0) {    /* unplaced (after a capture gap): stage the line, placed when the V-sync shows where we are */
++        if (d->stage_n >= CVBS_STAGE_MAX) return;
++        dst = &d->stage[d->stage_n * CVBS_OUT_W];
++        y = -500 + d->stage_n;  /* only used for the PAL line-delay adjacency test */
++        d->stage_n++;
++    } else {
++        if (y < 0 || y >= active_h) return;
++        dst = &d->fb[y * CVBS_OUT_W];
++        d->row_age[y] = 0;
++    }
++    if (d->line_len < 64) {   /* too short to decode: black, never leave the previous field's pixels */
++        uint32_t *r0 = dst;
++        for (int x = 0; x < CVBS_OUT_W; x++) r0[x] = 0xff000000u;
++        return;
++    }
+ 
+     const float fs      = (float)d->sample_rate_hz;
+     const float us_to_s = fs * 1e-6f;
+@@ -131,6 +169,23 @@
+     if (blank_n > 0) blank_avg /= (float)blank_n;
+     else blank_avg = sync_avg + 0.286f * (d->white_level - d->sync_level);
+ 
++    /* Vertical-interval line (EQ or broad pulses): sync is low again at ~32.3..33.5 us (half-line pulse), where
++     * a normal line has picture or blanking. Draw such a line black (counting can be off by a line on air). */
++    {
++        int w0 = (int)(32.3f * us_to_s), w1 = (int)(33.5f * us_to_s);
++        if (w1 < d->line_len && w1 > w0) {
++            float m = 0.0f;
++            for (int i = w0; i < w1; i++) m += d->line_buf[i];
++            m /= (float)(w1 - w0);
++            if (blank_avg - sync_avg > 0.05f && m < sync_avg + 0.4f * (blank_avg - sync_avg)) {
++                uint32_t *r1 = dst;
++                for (int x = 0; x < CVBS_OUT_W; x++) r1[x] = 0xff000000u;
++                d->vbi_lines_blanked++;
++                return;
++            }
++        }
++    }
++
+     /* Scene-brightness-invariant 40 IRE sync pulse height tracking (RS-170A / BT.1700):
+      * 100 IRE video_span = 2.5 * 40 IRE sync_h, independent of dark vs bright FPV scenes. */
+     float line_sync_h = blank_avg - sync_avg;
+@@ -190,12 +245,62 @@
+             acc_s *= inv_cn2;
+             float amp2 = acc_c * acc_c + acc_s * acc_s;
+             d->last_burst_amp = amp2;
++            d->burst_amp2_avg += 0.02f * (amp2 - d->burst_amp2_avg);
+ 
+-            /* Color killer window: PAL 4.43 MHz sits higher on LPF skirt than NTSC 3.58 MHz */
+-            const float min_amp2 = is_pal ? 0.0055f : 0.011f;
+-            if (amp2 > min_amp2 && amp2 < 0.16f) {
+-                float amp = amp2;
+-                for (int k = 0; k < 5; k++) amp = 0.5f * (amp + amp2 / (amp + 1e-9f));
++            /* Noise reference: same burst window correlated at fsc -/+ 1.25 MHz (no burst energy
++             * there, only noise / leakage).  Burst test is relative, so it follows the actual
++             * noise instead of one fixed absolute threshold. */
++            float nz2 = 0.0f;
++            if (!is_pal) {
++                for (int s = -1; s <= 1; s += 2) {
++                    float wn = TWO_PI_F * (fsc + (float)s * 1.25e6f) / fs;
++                    float p0 = wn * (float)cb0;
++                    float nc = fast_cosf(p0), ns = fast_sinf(p0);
++                    float ndc = fast_cosf(wn), nds = fast_sinf(wn);
++                    float ac = 0.0f, as_ = 0.0f;
++                    for (int i = cb0; i < cb1; i++) {
++                        float v = (d->line_buf[i] - blank_avg) * inv_video_span;
++                        ac += v * nc; as_ += v * ns;
++                        float n1 = nc * ndc - ns * nds;
++                        float n2 = nc * nds + ns * ndc;
++                        nc = n1; ns = n2;
++                    }
++                    ac *= inv_cn2; as_ *= inv_cn2;
++                    nz2 += 0.5f * (ac * ac + as_ * as_);
++                }
++                d->burst_noise2 = nz2;
++                d->burst_noise2_avg += 0.02f * (nz2 - d->burst_noise2_avg);
++            }
++
++            /* Colour killer. NTSC: line is good if burst power > small absolute floor AND
++             * > K x noise reference.  Hysteresis: +2 per good line, -1 per bad line,
++             * colour on at score >= 8, off at 0.  Bad line while on: hold last burst reference. */
++            const float min_amp2 = is_pal ? 0.0055f : CK_MIN_AMP2;
++            int line_ok;
++            if (is_pal) line_ok = (amp2 > min_amp2 && amp2 < 0.16f);
++            else        line_ok = (amp2 > min_amp2 && amp2 < 0.16f && amp2 > CK_SNR_K * nz2);
++            int pass;
++            if (is_pal) {
++                pass = line_ok;
++            } else {
++                /* staged lines may be vertical-interval lines (no burst by design): they must not turn the colour killer off */
++                d->ck_score += line_ok ? 2.0f : (d->stage_n > 0 && d->cur_line < 0 ? 0.0f : -1.0f);
++                if (d->ck_score > CK_MAX) d->ck_score = CK_MAX;
++                if (d->ck_score < 0.0f)   d->ck_score = 0.0f;
++                if (!d->ck_on && d->ck_score >= 8.0f) d->ck_on = 1;
++                if (d->ck_on && d->ck_score <= 0.0f)  d->ck_on = 0;
++                pass = line_ok && d->ck_on;
++                if (d->ck_on && !line_ok) {
++                    burst_cos = d->hold_bc; burst_sin = d->hold_bs;
++                    chroma_gain = d->hold_gain;
++                    use_chroma = 1; d->color_locked = 1;
++                }
++            }
++            if (pass) {
++                float amp2c = amp2 - nz2;   /* remove noise bias before ACC */
++                if (amp2c < 0.25f * amp2) amp2c = 0.25f * amp2;
++                float amp = amp2c;
++                for (int k = 0; k < 5; k++) amp = 0.5f * (amp + amp2c / (amp + 1e-9f));
+                 float inv_amp = 1.0f / (amp + 1e-6f);
+                 /* Unit vector opposite burst phase (-U for NTSC; -U +/- 45 deg for PAL) */
+                 float ux = -acc_c * inv_amp;
+@@ -238,11 +343,12 @@
+                  * compensating FIR/RF subcarrier rolloff for both NTSC (3.58M) and PAL (4.43M). */
+                 chroma_gain = 0.40f * inv_amp;
+                 if (chroma_gain < 2.0f) chroma_gain = 2.0f;
+-                if (chroma_gain > 3.8f) chroma_gain = 3.8f;
++                if (chroma_gain > CK_GAIN_MAX) chroma_gain = CK_GAIN_MAX;
+ 
+                 use_chroma = 1;
+                 d->color_locked = 1;
+-            } else {
++                d->hold_bc = burst_cos; d->hold_bs = burst_sin; d->hold_gain = chroma_gain;
++            } else if (!use_chroma) {
+                 d->color_locked = 0;
+                 d->pal_burst_valid = 0;
+             }
+@@ -257,7 +363,7 @@
+     const float max_fpos  = (float)(d->line_len - (int)sc_half_f - 4);
+     const float *lb       = d->line_buf;
+ 
+-    uint32_t *row = &d->fb[y * CVBS_OUT_W];
++    uint32_t *row = dst;
+ 
+     if (!use_chroma) {
+         /* Fast luma-only path (no chroma arrays, no LO) */
+@@ -379,6 +485,12 @@
+ static inline int process_baseband_sample(fm_cvbs_demod_t *d, float bb)
+ {
+     int field_done = 0;
++    d->smp++;
++
++    if (d->vi_hold > 0.0f) {          /* rest of the vertical interval: ignore H-sync-like pulses */
++        d->vi_hold -= 1.0f;
++        if (d->vi_hold <= 0.0f) d->vi_relax = 1;
++    }
+ 
+     /* Zero-overshoot linear-phase 3-tap symmetric FIR video LPF (1-sample constant group delay):
+      *   15.36 MSPS: [0.16, 0.68, 0.16] -> crisp luma/OSD, passes 3.58/4.43M chroma, attenuates f^2 FM noise
+@@ -421,6 +533,18 @@
+     float span = d->white_level - d->sync_level;
+     if (span < 0.08f) span = 0.08f;
+ 
++    /* fix5: raw low-run tracker for the broad-pulse train test (independent of the leaky H-sync integrator,
++     * which merges the serrations of a broad-pulse train into one long run) */
++    {
++        float thr0 = (d->hsync_locked && d->sync_thr_locked != 0.0f) ? d->sync_thr_locked
++                         : (d->sync_level + 0.145f * ((d->white_level - d->sync_level) < 0.08f ? 0.08f : (d->white_level - d->sync_level)));
++        if (vs < thr0) d->lowrun++;
++        else {
++            int lo_s = (int)(d->nom_line_samples * 0.315f), hi_s = (int)(d->nom_line_samples * 0.57f); /* 20 .. 36 us */
++            if (d->lowrun >= lo_s && d->lowrun <= hi_s) { d->bp_prev = d->smp - (uint32_t)d->lowrun; d->bp_valid = 1; }
++            d->lowrun = 0; d->bp_latched = 0;
++        }
++    }
+     float sync_thr = (d->hsync_locked && d->sync_thr_locked != 0.0f)
+                          ? d->sync_thr_locked
+                          : (d->sync_level + 0.145f * span);
+@@ -445,11 +569,15 @@
+             d->in_sync = 1;
+             int min_phase_ok = d->hsync_locked ? (d->line_pos > d->nom_line_samples * 0.78f)
+                                                : (d->line_pos > d->nom_line_samples * 0.55f);
++            if (d->vi_relax && d->line_pos > d->nom_line_samples * 0.2f) min_phase_ok = 1;  /* first line after the vertical interval, any phase */
++            if (d->vi_hold > 0.0f) min_phase_ok = 0;
++            int was_resync = d->resync;
++            if (was_resync) min_phase_ok = 1;
+             if (min_phase_ok) {
+                 int lead = d->sync_run + d->hsync_lead_s;
+                 int trim = d->line_len - lead;
+                 if (trim > 0) d->line_len = trim;
+-                if (d->hsync_locked) {
++                if (d->hsync_locked && !was_resync) {
+                     decode_scanline(d);
+                 }
+ 
+@@ -463,7 +591,12 @@
+                 d->line_len = keep;
+                 d->line_pos = (float)keep;
+                 d->cur_edge_frac = d->sync_edge_frac;
++                d->vi_relax = 0; d->resync = 0;
+                 d->cur_line++;
++                if (d->vs_first) {   /* first H edge after the vertical interval = field line 10: snap, do not trust the flywheel count (it differs by 1 between 262- and 262.5-line sources) */
++                    d->vs_first = 0;
++                    if (d->detected_std != CVBS_STD_PAL && d->cur_line >= 5 && d->cur_line <= 8) d->cur_line = 7;
++                }
+                 d->hsync_count++;
+                 d->hsync_locked = 1;
+                 d->missed_hsync = 0;
+@@ -471,7 +604,20 @@
+             }
+         }
+         /* Broad V-sync pulse detection (>= 13.5 us continuous sync) */
+-        if (d->sync_run >= d->vsync_s && d->vsync_cooldown == 0) {
++        /* fix5 (vertical lock): a V-sync needs a TRAIN of broad pulses, not one long low run.
++         * Method borrowed from ld-decode / hacktv style pulse classification (field start = a run of
++         * broad/VSYNC pulses one half line apart; a single long low stretch is not a vertical interval):
++         * the first broad pulse is only a candidate; the second one, 31.8 us (half a line, +-8 us) later,
++         * confirms it. A long flat sync-level plateau (receiver gain step / dropout) never confirms. */
++        int bp_event = 0;
++        if (d->lowrun >= d->vsync_s && !d->bp_latched && d->bp_valid) {
++            uint32_t s1 = d->smp - (uint32_t)d->lowrun;
++            uint32_t dsp = s1 - d->bp_prev;
++            if (dsp >= (uint32_t)(0.38f * d->nom_line_samples) && dsp <= (uint32_t)(0.62f * d->nom_line_samples)) {
++                bp_event = 1; d->bp_latched = 1;
++            }
++        }
++        if (bp_event && d->vsync_cooldown == 0) {
+             d->vsync_count++;
+             d->lines_last_field = d->cur_line;
+             if (d->force_std == CVBS_STD_AUTO && d->cur_line > 200 && d->cur_line < 350) {
+@@ -486,12 +632,29 @@
+                     d->out_h = 240;
+                 }
+             }
+-            if (d->cur_line > 100) {
++            if (d->cur_line >= 240 && d->cur_line <= 330) d->field_lines = d->cur_line;
++            if (d->cur_line < 0 && d->stage_n > 0) {
++                /* Capture gap: the m staged lines are the last m lines of the field before this V-sync. */
++                const int is_pal2 = (d->detected_std == CVBS_STD_PAL);
++                int N = d->field_lines ? d->field_lines : (is_pal2 ? 312 : 262);
++                int fa = is_pal2 ? 23 : 20, ah = is_pal2 ? 288 : 240, m = d->stage_n;
++                for (int k = 0; k < m; k++) {
++                    int yy = (N - m + k) - fa;
++                    if (yy < 0 || yy >= ah) continue;
++                    for (int x = 0; x < CVBS_OUT_W; x++) d->fb[yy * CVBS_OUT_W + x] = d->stage[k * CVBS_OUT_W + x];
++                    d->row_age[yy] = 0;
++                }
++            }
++            d->stage_n = 0;
++            if (d->cur_line > 100 || d->cur_line < 0) {
+                 d->frames_completed++;
+                 field_done = 1;
+             }
+             d->cur_line = 0;
+-            d->vsync_cooldown = 180;
++            d->vi_hold = 5.1f * d->nom_line_samples;  /* broad pulses + post-EQ end ~5.8 lines after detection */
++            d->vi_relax = 0;
++            d->vsync_cooldown = 20;   /* fix5: was 180; a false train must not block the real one for 11 ms */
++            d->vs_first = 1;
+             d->pal_prev_line = -10;
+         }
+     } else {
+@@ -500,6 +663,7 @@
+             d->sync_int = 0.0f;
+             d->in_sync = 0;
+             d->sync_run = 0;
++            d->bp_latched = 0;
+         }
+     }
+ 
+@@ -514,6 +678,7 @@
+         if (d->missed_hsync >= 10) {
+             d->hsync_locked = 0;
+             d->sync_thr_locked = 0.0f;
++            d->color_locked = 0; d->ck_on = 0; d->ck_score = 0.0f;
+         }
+         if (d->vsync_cooldown > 0) d->vsync_cooldown--;
+         /* Allow PAL auto-detect (up to 325 lines) before first V-sync confirms standard */
+@@ -527,6 +692,13 @@
+         }
+     }
+ 
++    if (field_done) {   /* rows not refreshed for CVBS_ROW_MAX_AGE fields go black: honest, never stale */
++        for (int r = 0; r < CVBS_OUT_H_MAX; r++) {
++            if (d->row_age[r] < 255) d->row_age[r]++;
++            if (d->row_age[r] == CVBS_ROW_MAX_AGE + 1)
++                for (int x = 0; x < CVBS_OUT_W; x++) d->fb[r * CVBS_OUT_W + x] = 0xff000000u;
++        }
++    }
+     return field_done;
+ }
+ 
+@@ -648,3 +820,12 @@
+         }
+     }
+ }
++
++int fm_cvbs_process_bb8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t count)
++{
++    int fields = 0;
++    const float k = (d->invert_fm ? -1.0f : 1.0f) * (1.0f / 64.0f);
++    for (uint32_t n = 0; n < count; n++)
++        fields += process_baseband_sample(d, k * (float)bb[n]);
++    return fields;
++}
+diff -ruN a/sdr/fm_cvbs_demod.h b/sdr/fm_cvbs_demod.h
+--- a/sdr/fm_cvbs_demod.h	2026-01-01 00:00:00.000000000 -0800
++++ b/sdr/fm_cvbs_demod.h	2026-01-01 00:00:00.000000000 -0800
+@@ -15,6 +15,8 @@
+ #endif
+ 
+ #define CVBS_OUT_W      640
++#define CVBS_STAGE_MAX  340   /* GUARD: buffer size for staged lines (one field + margin), 2026-12-07 */
++#define CVBS_ROW_MAX_AGE 3    /* GUARD: brief route (c): a row not drawn for this many fields is painted black, 2026-12-07 */
+ #define CVBS_OUT_H_MAX  288   /* 240 active lines NTSC, 288 active lines PAL (single field) */
+ 
+ typedef enum {
+@@ -65,6 +67,16 @@
+     int      missed_hsync;     /* consecutive free-run lines without H-sync */
+     int      vsync_armed;      /* prevents re-triggering V-sync during same vertical interval */
+     int      vsync_cooldown;   /* lines until next V-sync allowed */
++    float    vi_hold;          /* samples left in which H-sync is ignored after a V-sync (rest of the vertical interval) */
++    int      vi_relax;         /* 1 = next H-sync accepted at any phase (interlace: field 2 is half a line out) */
++    int resync;
++    int vs_first;
++    int bp_latched;    /* fix5: this broad-pulse candidate already handled (cleared when the sync run ends) */
++    int lowrun;        /* fix5: samples the sync LPF has been below the sync threshold */
++    int bp_valid;      /* fix5: bp_prev holds the start of a previous broad-pulse candidate in this window */
++    uint32_t smp;      /* fix5: sample counter */
++    uint32_t bp_prev;  /* fix5: sample index at which the previous broad-pulse candidate began */
++    uint32_t vbi_lines_blanked;/* telemetry: lines painted black as vertical-interval lines */
+     int      cur_line;         /* current line index within field */
+     int      lines_last_field; /* detected lines in previous field (for NTSC/PAL auto) */
+     cvbs_std_t detected_std;
+@@ -85,6 +97,10 @@
+ 
+     /* Output framebuffer (ARGB8888, 640 x active_h) */
+     uint32_t fb[CVBS_OUT_W * CVBS_OUT_H_MAX];
++    uint32_t stage[CVBS_OUT_W * CVBS_STAGE_MAX]; /* lines decoded before the first V-sync of a capture window */
++    int      stage_n;          /* lines staged so far in this window */
++    int      field_lines;      /* measured lines per field (cur_line at V-sync), 0 = unknown */
++    uint8_t  row_age[CVBS_OUT_H_MAX]; /* fields since each fb row was last drawn */
+     int      out_h;            /* 240 for NTSC, 288 for PAL */
+ 
+     /* Telemetry / lock diagnostics */
+@@ -94,9 +110,21 @@
+     int      color_locked;
+     float    last_burst_amp;
+     float    est_snr_db;
++
++    /* colour-fix: burst SNR test + line-count hysteresis (NTSC) */
++    float    burst_amp2_avg;   /* smoothed burst power amp^2 (status/HUD: how much colour reaches the decoder) */
++    float    burst_noise2_avg; /* smoothed off-frequency noise power */
++    float    burst_noise2;     /* off-frequency reference power in the burst window */
++    float    ck_score;         /* hysteresis counter, 0..CK_MAX */
++    int      ck_on;            /* colour killer state: 1 = colour on */
++    float    hold_bc, hold_bs; /* last good burst unit vector (-U reference) */
++    float    hold_gain;        /* last good chroma gain */
+ } fm_cvbs_demod_t;
+ 
+ /* Initialize demodulator state for a given sample rate (e.g. 15360000 or 7680000). */
++/* Call when the IQ stream jumps (e.g. before each separate capture window): line count becomes 'unplaced'
++ * (nothing drawn) until the next V-sync, H-sync is re-acquired at any phase. */
++void fm_cvbs_discontinuity(fm_cvbs_demod_t *d);
+ void fm_cvbs_init(fm_cvbs_demod_t *d, uint32_t sample_rate_hz, int enable_color);
+ 
+ /* Process interleaved signed 16-bit I/Q pairs (count = number of complex samples).
+@@ -112,6 +140,11 @@
+  * Returns number of complete video fields finished during this call. */
+ int fm_cvbs_process_i8(fm_cvbs_demod_t *d, const int8_t *iq, uint32_t count);
+ 
++/* fix9: process int8 baseband from the on-radio demod (CMD_FM_DEMOD): 64 counts per radian of phase
++ * step per sample (sdr/s2_fm_disc.h FMD_COUNTS_PER_RAD), DC already removed. Same level as the
++ * float atan2 path of fm_cvbs_process_i16_strided(). Returns fields finished. */
++int fm_cvbs_process_bb8(fm_cvbs_demod_t *d, const int8_t *bb, uint32_t count);
++
+ /* Scale active field (640 x out_h) into a target 640x360 ARGB canvas with SWAR 50/50 vertical blend. */
+ void fm_cvbs_blit_640x360(const fm_cvbs_demod_t *d, uint32_t *dst_argb, int dst_stride_px);
+ 
+diff -ruN a/sdr/s2_sdr_daemon.c b/sdr/s2_sdr_daemon.c
+--- a/sdr/s2_sdr_daemon.c	2026-01-01 00:00:00.000000000 -0800
++++ b/sdr/s2_sdr_daemon.c	2026-01-01 00:00:00.000000000 -0800
+@@ -5,6 +5,7 @@
+  *   1. Fast FPV live loop:
+  *      - Zero-copy split circular wrap handling (eliminates 1.96 MiB rot_tmp + 0.98 MiB
+  *        g_demod_iq + two 245,760-sample memory passes via fm_cvbs_process_i16_strided).
++ * BANDAID: skips the first 5.4 ms of every I/Q window to hide a fixed-position capture transient (2nd ant slot live 1.30-5.30 ms, 1st drops 4.35-5.30 ms). Root cause unknown; see notes/rolling-live-vs-replay.md. set-skip 0 disables.
+  *      - Skips 16x 256-pt FFT + waterfall + 2048-pt FM scope whenever CVBS video or
+  *        FPV holdover is active.
+  *      - Removes unconditional sleep_ms(30) when video is locked (0 ms locked, 5 ms mute retry).
+@@ -36,7 +37,8 @@
+ 
+ #include "fm_cvbs_demod.h"
+ 
+-/* ---- Linux aarch64 syscall numbers ---- */
++/* ---- Linux aarch64 syscall numbers (HOSTTEST = x86-64 numbers, host-side test build only) ---- */
++#ifndef HOSTTEST
+ #define SYS_unlinkat      35
+ #define SYS_openat        56
+ #define SYS_close         57
+@@ -49,6 +51,20 @@
+ #define SYS_renameat      38
+ #define SYS_mkdirat       34
+ #define SYS_exit_group    94
++#else
++#define SYS_unlinkat      263
++#define SYS_openat        257
++#define SYS_close         3
++#define SYS_getdents64    217
++#define SYS_read          0
++#define SYS_write         1
++#define SYS_ioctl         16
++#define SYS_nanosleep     35
++#define SYS_clock_gettime 228
++#define SYS_renameat      264
++#define SYS_mkdirat       258
++#define SYS_exit_group    231
++#endif
+ 
+ #define AT_FDCWD          (-100)
+ #define O_RDONLY          0
+@@ -106,6 +122,7 @@
+ #define CMD_IQ_STREAM_I8     12u
+ #define CMD_IQ_STREAM_RAW    13u
+ #define CMD_RESTORE_DIGITAL  14u
++#define CMD_FM_DEMOD         16u
+ 
+ #define IQ_FLAG_WAIT_ACTIVE  0x80000000u
+ 
+@@ -123,7 +140,9 @@
+ };
+ 
+ /* ---- IPC file paths ---- */
++#ifndef ODJI_DIR
+ #define ODJI_DIR         "/data/local/tmp/odji"
++#endif
+ #define PATH_ANALOG_ON   ODJI_DIR "/analog-on"
+ #define PATH_ANALOG_CMD  ODJI_DIR "/analog.cmd"
+ #define PATH_ANALOG_ST   ODJI_DIR "/analog.status"
+@@ -151,6 +170,18 @@
+ };
+ 
+ /* ---- Syscall wrappers ---- */
++#ifdef HOSTTEST
++static inline s64 sc6(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5)
++{
++    s64 ret;
++    register u64 r10 __asm__("r10") = a3;
++    register u64 r8  __asm__("r8")  = a4;
++    register u64 r9  __asm__("r9")  = a5;
++    __asm__ volatile("syscall" : "=a"(ret) : "0"(nr), "D"(a0), "S"(a1), "d"(a2), "r"(r10), "r"(r8), "r"(r9)
++                     : "rcx", "r11", "memory");
++    return ret;
++}
++#else
+ static inline s64 sc6(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5)
+ {
+     register u64 x8 __asm__("x8") = nr;
+@@ -166,6 +197,7 @@
+                      : "memory");
+     return (s64)x0;
+ }
++#endif
+ 
+ static s64 sys_open(const char *p, int f, int m) { return sc6(SYS_openat, (u64)AT_FDCWD, (u64)p, (u64)f, (u64)m, 0, 0); }
+ static s64 sys_close(int fd) { return sc6(SYS_close, (u64)fd, 0, 0, 0, 0, 0); }
+@@ -390,19 +422,38 @@
+     return 0;
+ }
+ 
+-static int s2_cmd(int fd, u32 cmd, u32 a0, u32 a1, u32 a2, u32 a3,
+-                  struct odji_rsp *rsp, void *payload, u32 max_len, u32 tmo)
++/* fix10: s2_cmd split into send half + receive half (same sync ioctls, same 64 KB reads) so the
++ * main loop can send the NEXT capture request before it joins the worker (see notes/fix10.md).
++ * g_t_* = per-stage timestamps (us) of the last command, read by the timing block. */
++static u64 now_us(void);
++static u64 g_t_req0, g_t_req1, g_t_rx0, g_t_hdr, g_t_end;
++static int s2_send(int fd, u32 cmd, u32 a0, u32 a1, u32 a2, u32 a3)
+ {
+     struct odji_req req = { ODJI_MAGIC, cmd, a0, a1, a2, a3 };
+-    if (bulk_xfer(fd, EP_OUT, &req, sizeof(req), 2000) != (s64)sizeof(req)) return -1;
++    g_t_req0 = now_us();
++    s64 r = bulk_xfer(fd, EP_OUT, &req, sizeof(req), 2000);
++    g_t_req1 = now_us();
++    return r != (s64)sizeof(req) ? -1 : 0;
++}
++static int s2_recv(int fd, u32 cmd, struct odji_rsp *rsp, void *payload, u32 max_len, u32 tmo)
++{
++    g_t_rx0 = now_us();
+     if (bulk_read_exact(fd, (u8 *)rsp, sizeof(*rsp), tmo) != 0) return -1;
++    g_t_hdr = now_us();
+     if (rsp->magic != ODJI_MAGIC || rsp->cmd != cmd) return -1;
+     if (rsp->len > 0) {
+         if (!payload || rsp->len > max_len) return -1;
+         if (bulk_read_exact(fd, (u8 *)payload, rsp->len, tmo) != 0) return -1;
+     }
++    g_t_end = now_us();
+     return 0;
+ }
++static int s2_cmd(int fd, u32 cmd, u32 a0, u32 a1, u32 a2, u32 a3,
++                  struct odji_rsp *rsp, void *payload, u32 max_len, u32 tmo)
++{
++    if (s2_send(fd, cmd, a0, a1, a2, a3) != 0) return -1;
++    return s2_recv(fd, cmd, rsp, payload, max_len, tmo);
++}
+ 
+ static s32 read_soc_temp_c(void)
+ {
+@@ -500,8 +551,19 @@
+ /* ---- Global daemon & DSP state (2.95 MiB lighter BSS than v1: no rot_tmp, no g_demod_iq!) ---- */
+ #define ANALOG_IQ_BYTES  0x001e0000u  /* 1,966,080 B = 16.00 ms @ 15.36 MSPS */
+ static u8  g_iq_buf[ANALOG_IQ_BYTES];
+-static fm_cvbs_demod_t g_demod;
+-static int g_demod_inited;
++static u32 g_skip_pairs = 82944u; /* 5.4 ms @ 15.36 MSPS; fix6 start-up blanking */
++/* fix11: one demod state per worker thread (g_dm[slot]); g_dp = state of the window published last
++ * (used by render_canvas / status). process_iq_frame (raw path, always slot 0, runs alone) uses g_dm[0]. */
++static fm_cvbs_demod_t g_dm[2];
++static fm_cvbs_demod_t *g_dp = &g_dm[0];
++#define g_demod (*g_dp)
++static int g_dinit[2];
++/* fix9: opt-in on-radio FM demod (CMD_FM_DEMOD). Default 0 = raw I/Q path, identical to fix8. */
++static volatile int g_radio_demod;      /* 1 = use CMD_FM_DEMOD while locked/holding */
++static int g_radio_fb;                  /* 1 = radio path failed, fell back to raw */
++static const char *g_radio_fb_why = "";
++static volatile int g_radio_bad;        /* worker: radio reply failed validation */
++static u32 g_rad_n, g_rad_ok;
+ static u32 g_psd_db[256];
+ static u32 g_psd_peak[256];
+ static u8  g_waterfall[120][256];
+@@ -663,6 +725,7 @@
+             p = buf_str(p, g_demod.color_locked ? "CLR | H" : "BW | H");
+             p = buf_u64(p, g_demod.hsync_count);
+             p = buf_str(p, " V"); p = buf_u64(p, g_demod.vsync_count);
++            p = buf_str(p, " B"); p = buf_u64(p, (u64)(g_demod.burst_amp2_avg * 10000.0f + 0.5f));
+         }
+         px_text(8, 8, hud, 0xffe8f7ff);
+ 
+@@ -798,7 +861,14 @@
+     p = buf_str(p, "air_model=Sparrow2-Internal-SDR\n");
+     p = buf_str(p, "air_sw=s2-ap-hook-v2\n");
+     p = buf_str(p, "air_hw=Sparrow2-RXDFE\n");
++    p = buf_str(p, "burst_amp2_e4="); p = buf_u64(p, (u64)(g_demod.burst_amp2_avg * 10000.0f + 0.5f)); p = buf_str(p, "\n");
++    p = buf_str(p, "burst_noise2_e4="); p = buf_u64(p, (u64)(g_demod.burst_noise2_avg * 10000.0f + 0.5f)); p = buf_str(p, "\n");
++    p = buf_str(p, "color_locked="); p = buf_u64(p, (u64)(g_demod.color_locked ? 1 : 0)); p = buf_str(p, "\n");
+     p = buf_str(p, "scan_mask="); p = buf_str(p, g_scan_mask_hex);     p = buf_str(p, "\n");
++    p = buf_str(p, "demod=");     p = buf_str(p, g_radio_demod ? "radio" : (g_radio_fb ? "raw-FALLBACK" : "raw")); p = buf_str(p, "\n");
++    p = buf_str(p, "demod_radio_frames="); p = buf_u64(p, g_rad_n);  p = buf_str(p, "\n");
++    p = buf_str(p, "demod_radio_locked="); p = buf_u64(p, g_rad_ok); p = buf_str(p, "\n");
++    if (g_radio_fb) { p = buf_str(p, "demod_fallback_reason="); p = buf_str(p, g_radio_fb_why); p = buf_str(p, "\n"); }
+     write_file_atomic(PATH_ANALOG_TMP, PATH_ANALOG_ST, buf, (size_t)(p - buf));
+ }
+ 
+@@ -829,6 +899,7 @@
+         return -110;
+     }
+     const s16 *s = (const s16 *)raw;
++    fm_cvbs_demod_t *dm = &g_dm[0];
+ 
+     /* Measure RMS & DC on 4096 strided samples across the entire capture */
+     u32 stride = npairs / 4096u;
+@@ -868,21 +939,30 @@
+     int cvbs_ok = 0;
+     u32 h_gain = 0;
+     if (single_ant && npairs <= 249856u && rms_x10 >= 80u) {
+-        if (!g_demod_inited) {
+-            fm_cvbs_init(&g_demod, 15360000u, 1);
+-            g_demod_inited = 1;
++        if (!g_dinit[0]) {
++            fm_cvbs_init(dm, 15360000u, 1);
++            g_dinit[0] = 1;
+         }
+-        u32 h_before = g_demod.hsync_count;
++        fm_cvbs_discontinuity(dm);   /* each capture window is a separate piece of the signal */
++        u32 h_before = dm->hsync_count;
+         u32 wrap_pairs = wrap_off / 8u;
++        /* fix6: every capture window starts with a ~5.3 ms receiver start-up disturbance (measured at the
++         * same buffer offset in 86/86 dumps, ESP on or off). Skip buffer pairs [0..g_skip_pairs).
++         * Switch off at run time with "set-skip 0" in analog.cmd. */
++        u32 sk = g_skip_pairs < npairs ? g_skip_pairs : 0u;
+         if (wrap_pairs > 0u && wrap_pairs < npairs) {
+-            /* Zero-copy circular unroll: oldest tail [wrap_pairs..npairs), then newest head [0..wrap_pairs) */
+-            u32 tail_pairs = npairs - wrap_pairs;
+-            fm_cvbs_process_i16_strided(&g_demod, s + 4u * wrap_pairs + off, tail_pairs, 4u, mi, mq);
+-            fm_cvbs_process_i16_strided(&g_demod, s + off, wrap_pairs, 4u, mi, mq);
++            /* time order: tail [wrap..npairs) then head [0..wrap) */
++            u32 t0 = wrap_pairs > sk ? wrap_pairs : sk;
++            if (t0 < npairs)
++                fm_cvbs_process_i16_strided(dm, s + 4u * t0 + off, npairs - t0, 4u, mi, mq);
++            if (wrap_pairs > sk) {
++                if (sk) fm_cvbs_discontinuity(dm);
++                fm_cvbs_process_i16_strided(dm, s + 4u * sk + off, wrap_pairs - sk, 4u, mi, mq);
++            }
+         } else {
+-            fm_cvbs_process_i16_strided(&g_demod, s + off, npairs, 4u, mi, mq);
++            fm_cvbs_process_i16_strided(dm, s + 4u * sk + off, npairs - sk, 4u, mi, mq);
+         }
+-        h_gain = g_demod.hsync_count - h_before;
++        h_gain = dm->hsync_count - h_before;
+         /* Require fresh H-sync pulses in THIS capture (avoids stale hsync_locked carry-over) */
+         if (h_gain >= 20u) {
+             cvbs_ok = 1;
+@@ -1151,6 +1231,274 @@
+     update_scan_mask_hex();
+ }
+ 
++static void sleep_us(u32 us){ struct timespec ts; ts.tv_sec=0; ts.tv_nsec=(s64)us*1000; sc6(SYS_nanosleep,(u64)&ts,0,0,0,0,0);}
++
++/* ---- fix9: on-radio demod frame ------------------------------------------------------------
++ * Reply payload of CMD_FM_DEMOD: 16-byte info {rms2_x10, rms3_x10, slot, nA} + nA bytes segment A
++ * (time order) + remaining bytes segment B. Samples are int8, 64 counts/rad (s2_fm_disc.h), DC already
++ * removed and start-up samples skipped by the M7. Returns dbm like process_iq_frame. Sets g_radio_bad
++ * if the reply is malformed (main thread then falls back to raw I/Q). */
++static s32 process_radio_frame(fm_cvbs_demod_t *dm, int *dinit, const u8 *raw, u32 nbytes, u32 *out_hsync, int *out_cvbs_ok, u32 *out_rms_x10)
++{
++    int cvbs_ok = 0;
++    u32 rms_x10 = 0;
++    if (out_hsync) *out_hsync = 0;
++    if (nbytes < 16u) { g_radio_bad = 1; goto out; }
++    const u32 *info = (const u32 *)raw;
++    u32 slot = info[2], nA = info[3];
++    if (slot > 1u || nA > nbytes - 16u) { g_radio_bad = 1; goto out; }
++    rms_x10 = info[slot];
++    u32 nB = nbytes - 16u - nA;
++    __atomic_fetch_add(&g_rad_n, 1u, __ATOMIC_RELAXED);
++    if (nA > 0u) {
++        if (!*dinit) { fm_cvbs_init(dm, 15360000u, 1); *dinit = 1; }
++        fm_cvbs_discontinuity(dm);
++        u32 h_before = dm->hsync_count;
++        fm_cvbs_process_bb8(dm, (const int8_t *)(raw + 16), nA);
++        if (nB) {
++            fm_cvbs_discontinuity(dm);
++            fm_cvbs_process_bb8(dm, (const int8_t *)(raw + 16 + nA), nB);
++        }
++        u32 h_gain = dm->hsync_count - h_before;
++        if (h_gain >= 20u) { cvbs_ok = 1; __atomic_fetch_add(&g_rad_ok, 1u, __ATOMIC_RELAXED); }
++        if (out_hsync) { u32 sc = h_gain * 100u / 160u; *out_hsync = sc > 100u ? 100u : sc; }
++    }
++out:
++    if (out_cvbs_ok) *out_cvbs_ok = cvbs_ok;
++    if (out_rms_x10) *out_rms_x10 = rms_x10;
++    s32 dbm = -112 + approx_20log10(rms_x10 + 1u) - 10;
++    if (dbm < -115) dbm = -115;
++    if (dbm > -20)  dbm = -20;
++    return dbm;
++}
++
++/* ---- fix8: worker thread (clone, shared VM) -------------------------------------------------
++ * Thread structure idea (capture thread / demod thread, double buffer) after gilankpam/kepyur
++ * native/ (GPL-2.0). Only the demod+render half is moved; USB reads are unchanged. */
++struct wjob { u8 *buf; u32 len, status, ant, freq, band, ch; int in_holdover; int radio; };
++/* fix10 state */
++static u32 g_win_units = 30u;      /* radio window in 64 KB units of I/Q (30 = 0x1e0000 = 16 ms = fix9); set-window N */
++static u32 g_presend = 1u;         /* set-presend 0|1 */
++static u32 g_sleep_radio = 0u;     /* ms slept after a radio window (fix9: 5); set-sleep N */
++struct rxreq { u32 cmd, a0, a1, a2, a3; };
++static struct rxreq g_rx_q;
++static int g_rx_pend, g_rx_have, g_rx_have_ok;
++static struct odji_rsp g_rx_rsp;
++static u8 *g_rx_buf;
++static u32 g_pre_hit, g_pre_miss, g_rx_freq, g_rx_ant;
++struct wres { int valid; s32 dbm; u64 t_now; int probe; u32 sleep; int cvbs_ok; };
++/* fix11: three capture buffers (window k in buffer k % 3; freed when its job is collected, before window k+3) */
++static u8 g_iq_buf2[ANALOG_IQ_BYTES];
++static u8 g_iq_buf3[ANALOG_IQ_BYTES];
++static u8 *g_bufs[3] = { g_iq_buf, g_iq_buf2, g_iq_buf3 };
++static u32 g_wr;
++static int g_pend;
++static struct wjob g_pj;
++struct wslot {
++    struct wjob j; struct wres r;
++    volatile u32 go, done;
++    u32 tk;
++    u64 job_us, dem_us, t_start, t_end, wait_us;
++};
++static struct wslot g_ws[2];
++static volatile u32 g_wexit;
++static volatile u32 g_pub = 1u;    /* ticket allowed to run phase 2 next */
++static u32 g_tk_next = 1u;
++static u32 g_nw = 2u;              /* set-workers 1|2 */
++static int g_inq[2], g_inn;        /* slots in flight, oldest first */
++static int g_raw_infl, g_seed1;
++static struct wres g_carry;
++static u64 g_acc[16];
++static u64 g_job_sum[2]; static u32 g_job_n[2];
++static u32 g_join_blk, g_slot_busy;
++static u32 frames, hsync;
++static int ever_had_cvbs;
++static u64 last_cvbs_us, last_st_us;
++static struct diversity_ctx div;
++static u8 g_wstack[2][1u << 20] __attribute__((aligned(16)));
++#ifdef HOSTTEST
++static u32 g_host_spin_us;
++#define HOST_LOG_N 4096u
++struct host_log { u32 tk, slot; u64 t0, t_dem, t_pub; u32 seq; };
++static struct host_log g_host_log[HOST_LOG_N];
++#endif
++
++static void copy_demod(fm_cvbs_demod_t *dst, const fm_cvbs_demod_t *src)
++{
++    u8 *db = (u8 *)dst; const u8 *sb = (const u8 *)src;
++    for (u32 i = 0; i < sizeof(*dst); i++) db[i] = sb[i];
++}
++
++static void worker_job(u32 si)
++{
++    struct wslot *ws = &g_ws[si];
++    struct wjob *j = &ws->j;
++    fm_cvbs_demod_t *dm = &g_dm[si];
++    u64 tj0 = now_us();
++    ws->t_start = tj0;
++    int cvbs_ok = 0; u32 rms_x10 = 0, hs = 0;
++    u32 woff = calc_wrap_off(j->len, j->status);
++    int skip_fft = j->in_holdover ? 2 : 1;
++    s32 dbm;
++    /* phase 1: demod, parallel (own state; raw path only ever runs alone on slot 0) */
++    if (j->radio) dbm = process_radio_frame(dm, &g_dinit[si], j->buf, j->len, &hs, &cvbs_ok, &rms_x10);
++    else          dbm = process_iq_frame(j->buf, j->len, woff, j->ant, 1, skip_fft, &hs, &cvbs_ok, &rms_x10);
++#ifdef HOSTTEST
++    { u64 e = now_us() + g_host_spin_us; while (now_us() < e) { } }
++#endif
++    u64 t_dem = now_us();
++    ws->dem_us = t_dem - tj0;
++    /* phase 2: strictly in ticket (= capture) order */
++    while (__atomic_load_n(&g_pub, __ATOMIC_ACQUIRE) != ws->tk) sleep_us(100);
++    __atomic_thread_fence(__ATOMIC_ACQUIRE);
++    u64 t_now = now_us();
++    ws->wait_us = t_now - t_dem;
++    g_dp = dm; hsync = hs;
++    struct wres r; r.valid = 1; r.dbm = dbm; r.t_now = t_now; r.probe = 0; r.sleep = 0; r.cvbs_ok = cvbs_ok;
++    if (cvbs_ok) {
++        ever_had_cvbs = 1; last_cvbs_us = t_now; div.unlock_streak = 0u;
++        frames++;
++        render_canvas(1u, j->freq, BAND_NAMES[j->band], j->ch, dbm, j->ant, div.active_ant, hsync, frames, 1, 0);
++        if (j->ant == 0u) {
++            u32 interval = (dbm < -68) ? DIV_PROBE_FAST_N : DIV_PROBE_SLOW_N;
++            if (++div.probe_ctr >= interval) { div.probe_ctr = 0u; r.probe = 1; }
++        }
++    } else {
++        int is_rf_mute = (rms_x10 < 50u);
++        u64 since_cvbs = ever_had_cvbs ? (t_now - last_cvbs_us) : (HOLDOVER_TOTAL_US + 1ULL);
++        if (ever_had_cvbs && since_cvbs <= HOLDOVER_TOTAL_US) {
++            if (is_rf_mute && since_cvbs <= HOLDOVER_SOFT_US) {
++                r.sleep = 5;
++            } else {
++                int stage = (since_cvbs <= HOLDOVER_SOFT_US) ? 1 : 2;
++                frames++;
++                render_canvas(1u, j->freq, BAND_NAMES[j->band], j->ch, dbm, j->ant, div.active_ant, hsync, frames, 0, stage);
++                if (j->ant == 0u && !is_rf_mute && ++div.unlock_streak >= 2u) r.probe = 2;
++                r.sleep = j->radio ? g_sleep_radio : 5;
++            }
++        } else {
++            if (skip_fft == 2 && !j->radio) {
++                dbm = process_iq_frame(j->buf, j->len, woff, j->ant, 1, 0, &hs, &cvbs_ok, &rms_x10);
++                hsync = hs;
++                r.dbm = dbm;
++            }
++            if (!is_rf_mute || (t_now - last_st_us) >= 250000ULL) {
++                frames++;
++                render_canvas(1u, j->freq, BAND_NAMES[j->band], j->ch, dbm, j->ant, div.active_ant, hsync, frames, 0, 0);
++            }
++            if (j->ant == 0u && !is_rf_mute && ++div.probe_ctr >= 4u) { div.probe_ctr = 0u; r.probe = 2; }
++            r.sleep = 15;
++        }
++    }
++    ws->r = r;
++#ifdef HOSTTEST
++    g_host_log[(ws->tk - 1u) % HOST_LOG_N] = (struct host_log){ ws->tk, si, tj0, t_dem, t_now, g_canvas.hdr.seq };
++#endif
++    ws->t_end = now_us();
++    ws->job_us = ws->t_end - tj0;
++    __atomic_thread_fence(__ATOMIC_RELEASE);
++    __atomic_store_n(&g_pub, ws->tk + 1u, __ATOMIC_RELEASE);
++}
++
++static __attribute__((noinline)) void worker_loop(u32 si)
++{
++    struct wslot *ws = &g_ws[si];
++    for (;;) {
++        while (!__atomic_load_n(&ws->go, __ATOMIC_ACQUIRE)) { if (__atomic_load_n(&g_wexit, __ATOMIC_RELAXED)) return; sleep_us(100); }
++        __atomic_thread_fence(__ATOMIC_ACQUIRE);
++        __atomic_store_n(&ws->go, 0u, __ATOMIC_RELAXED);
++        worker_job(si);
++        __atomic_thread_fence(__ATOMIC_RELEASE);
++        __atomic_store_n(&ws->done, 1u, __ATOMIC_RELEASE);
++    }
++}
++static __attribute__((noinline)) void worker_main0(void) { worker_loop(0); }
++static __attribute__((noinline)) void worker_main1(void) { worker_loop(1); }
++
++#ifdef HOSTTEST
++extern int pthread_create(unsigned long *, const void *, void *(*)(void *), void *);
++static void *host_tramp(void *p) { ((void (*)(void))p)(); return 0; }
++static s64 start_thread(void (*fn)(void), void *stack_top)
++{
++    (void)stack_top; unsigned long t;
++    return pthread_create(&t, 0, host_tramp, (void *)fn) == 0 ? 1 : -1;
++}
++#else
++static s64 start_thread(void (*fn)(void), void *stack_top)
++{
++    register u64 x0 __asm__("x0") = 0x00050f00u; /* VM|FS|FILES|SIGHAND|THREAD|SYSVSEM */
++    register u64 x1 __asm__("x1") = (u64)stack_top - 16;
++    register u64 x2 __asm__("x2") = 0, x3 __asm__("x3") = 0, x4 __asm__("x4") = 0;
++    register u64 x8 __asm__("x8") = 220;
++    ((u64 *)x1)[0] = (u64)fn;
++    __asm__ volatile(
++        "svc #0\n"
++        "cbnz x0, 1f\n"
++        "ldr x5, [sp]\n"
++        "blr x5\n"
++        "mov x0, #0\n"
++        "mov x8, #93\n"
++        "svc #0\n"
++        "1:\n"
++        : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8) : "x5", "memory", "cc");
++    return (s64)x0;
++}
++#endif
++
++/* ---- capture-thread side (only the capture/main thread calls these) ---- */
++static void carry_clear(void) { g_carry.valid = 0; g_carry.probe = 0; g_carry.sleep = 0; }
++static void collect_oldest(void)
++{
++    int si = g_inq[0]; g_inq[0] = g_inq[1]; g_inn--;
++    struct wslot *ws = &g_ws[si];
++    if (!__atomic_load_n(&ws->done, __ATOMIC_ACQUIRE)) { g_join_blk++; while (!__atomic_load_n(&ws->done, __ATOMIC_ACQUIRE)) sleep_us(100); }
++    __atomic_thread_fence(__ATOMIC_ACQUIRE);
++    int pr = g_carry.valid ? g_carry.probe : 0;
++    g_carry = ws->r;
++    if (pr > g_carry.probe) g_carry.probe = pr;
++    g_acc[5] += ws->job_us; g_acc[6] += ws->dem_us;
++    g_job_sum[si] += ws->job_us; g_job_n[si]++;
++}
++static void quiesce_all(void) { while (g_inn > 0) collect_oldest(); }
++static int carry_take(struct wres *out)
++{
++    if (!g_carry.valid) { out->valid = 0; return 0; }
++    *out = g_carry; carry_clear(); return 1;
++}
++static void pipe_dispatch(void)
++{
++    int raw = !g_pj.radio;
++    if (raw || g_raw_infl) quiesce_all();   /* raw path uses shared spectrum state: run alone */
++    if (!raw) g_raw_infl = 0;
++    int si = raw ? 0 : (g_nw >= 2u ? (int)(g_tk_next & 1u) : 0);
++    for (;;) {   /* GUARD: slot-busy wait, counted as slot_busy in timing.txt (normally 0: we join down to nw-1 before dispatch), 2026-12-07 */
++        int busy = 0;
++        for (int i = 0; i < g_inn; i++) if (g_inq[i] == si) busy = 1;
++        if (!busy) break;
++        g_slot_busy++; collect_oldest();
++    }
++    if (!raw && si == 1 && g_seed1) {       /* state handover after a raw job / worker-count change */
++        quiesce_all();
++        if (g_dinit[0]) { copy_demod(&g_dm[1], &g_dm[0]); g_dinit[1] = 1; }
++        g_seed1 = 0;
++    }
++    if (raw) { g_raw_infl = 1; g_seed1 = 1; }
++    struct wslot *ws = &g_ws[si];
++    ws->j = g_pj; ws->tk = g_tk_next++; __atomic_store_n(&ws->done, 0u, __ATOMIC_RELAXED);
++    __atomic_thread_fence(__ATOMIC_RELEASE);
++    __atomic_store_n(&ws->go, 1u, __ATOMIC_RELEASE);
++    g_inq[g_inn++] = si;
++}
++
++/* fix10: read the reply of a pre-sent request now (before any other device command is sent) and keep it. */
++static void drain_keep(int fd)
++{
++    if (!g_rx_pend) return;
++    g_rx_pend = 0;
++    g_rx_have_ok = (s2_recv(fd, g_rx_q.cmd, &g_rx_rsp, g_rx_buf, ANALOG_IQ_BYTES, 3000) == 0);
++    g_rx_have = 1;
++}
++
+ int c_main(int argc, char **argv)
+ {
+     sys_mkdir(ODJI_DIR, 0777);
+@@ -1266,17 +1614,13 @@
+     u32 cur_ch   = 5u;
+     u32 cur_ant  = 0u;     /* 0=AUTO diversity, 1=ANT2, 2=ANT3 */
+     s32 cur_dbm  = -105;
+-    u32 frames   = 0u;
+-    u32 hsync    = 0u;
+     size_t cmd_pos = 0u;
+ 
+     /* Holdover & diversity state */
+-    int ever_had_cvbs = 0;
+-    u64 last_cvbs_us  = 0ULL;
+-    u64 last_st_us    = 0ULL;
+     u64 last_cmd_us   = 0ULL;
+-    struct diversity_ctx div;
+     diversity_reset(&div);
++    if (start_thread(worker_main0, g_wstack[0] + sizeof(g_wstack[0])) <= 0 ||
++        start_thread(worker_main1, g_wstack[1] + sizeof(g_wstack[1])) <= 0) { err_str("worker clone failed\n"); return 1; }
+ 
+     {
+         static char tmpc[8192];
+@@ -1291,6 +1635,7 @@
+ 
+     for (;;) {
+         u64 t_now = now_us();
++        if (cur_mode != 1 && g_inn) { quiesce_all(); carry_clear(); }   /* fix11: no job in flight outside analog mode */
+ 
+         /* 1-2. Poll menu.cmd + analog.cmd at least every 40 ms (keeps <40 ms UI responsiveness without hot-loop syscall overhead) */
+         if (cur_mode == 0 || (t_now - last_cmd_us) >= 40000ULL) {
+@@ -1303,6 +1648,7 @@
+                 sys_close((int)mfd);
+                 sys_unlink(PATH_MENU_CMD);
+                 if (mn > 0) {
++                    quiesce_all(); carry_clear();   /* fix11: menu commands touch shared state */
+                     mbuf[mn] = 0;
+                     if (starts_with(mbuf, "analog") || starts_with(mbuf, "open")) {
+                         s64 tfd = sys_open(PATH_ANALOG_ON, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+@@ -1324,6 +1670,7 @@
+                 if (cn > 0) {
+                     cbuf[cn] = 0;
+                     if ((size_t)cn < cmd_pos) cmd_pos = 0u;
++                    if ((size_t)cn != cmd_pos) { quiesce_all(); carry_clear(); drain_keep(fd); }   /* fix10: new commands may talk to the device; fix11: and touch shared state */
+                     char *line = cbuf + cmd_pos;
+                     while (*line) {
+                         char *nl = line;
+@@ -1351,7 +1698,7 @@
+                                 s2_cmd(fd, CMD_TUNE_5G, nf, 0, 0, 0, &rsp, tres, sizeof(tres), 3000);
+                                 cur_mode = 1;
+                                 /* Reset demodulator, holdover, spectrum peak, and probe best antenna immediately */
+-                                g_demod_inited = 0;
++                                g_dinit[0] = g_dinit[1] = 0;
+                                 ever_had_cvbs  = 0;
+                                 last_cvbs_us   = 0ULL;
+                                 mset(g_psd_peak, 0, sizeof(g_psd_peak));
+@@ -1360,7 +1707,7 @@
+                             }
+                         } else if (starts_with(line, "set-mode digital")) {
+                             cur_mode = 0;
+-                            g_demod_inited = 0;
++                            g_dinit[0] = g_dinit[1] = 0;
+                             ever_had_cvbs  = 0;
+                             restore_digital_mode(fd);
+                             render_canvas(0u, cur_freq, BAND_NAMES[cur_band], cur_ch, -110,
+@@ -1370,7 +1717,7 @@
+                             u32 bb = cur_band, bc = cur_ch > 0 ? cur_ch - 1u : 0u;
+                             run_live_scan(fd, do_all, &bb, &bc, &cur_dbm);
+                             cur_band = bb; cur_ch = bc + 1u; cur_freq = BAND_FREQ[bb][bc];
+-                            g_demod_inited = 0;
++                            g_dinit[0] = g_dinit[1] = 0;
+                             ever_had_cvbs  = 0;
+                             u32 nf = mhz_to_nf(cur_freq);
+                             if (nf) {
+@@ -1380,6 +1727,26 @@
+                             }
+                             render_canvas(cur_mode ? 1u : 2u, cur_freq, BAND_NAMES[cur_band], cur_ch,
+                                           cur_dbm, cur_ant, div.active_ant, hsync, ++frames, 0, 0);
++                        } else if (starts_with(line, "set-demod ")) {
++                            if (starts_with(line + 10, "radio")) { g_radio_demod = 1; g_radio_fb = 0; g_radio_fb_why = ""; }
++                            else if (starts_with(line + 10, "arm")) { g_radio_demod = 0; g_radio_fb = 0; g_radio_fb_why = ""; }
++                        } else if (starts_with(line, "set-window ")) {
++                            u32 w = (u32)parse_dec(line + 11);   /* fix10: radio window, 64 KB units, 30 = 16 ms (default) */
++                            if (w >= 4u && w <= 30u) g_win_units = w;
++                        } else if (starts_with(line, "set-workers ")) {
++                            u32 w = (u32)parse_dec(line + 12);   /* fix11: 1 = fix10 flow, 2 = two demod/render threads (default) */
++                            if (w == 1u || w == 2u) {
++                                quiesce_all();
++                                if (w == 1u && g_dp != &g_dm[0]) { copy_demod(&g_dm[0], g_dp); g_dinit[0] = 1; g_dp = &g_dm[0]; }
++                                if (w == 2u && g_nw == 1u) g_seed1 = 1;
++                                g_nw = w;
++                            }
++                        } else if (starts_with(line, "set-presend ")) {
++                            g_presend = (u32)parse_dec(line + 12) ? 1u : 0u;
++                        } else if (starts_with(line, "set-sleep ")) {
++                            u32 w = (u32)parse_dec(line + 10); if (w <= 50u) g_sleep_radio = w;
++                        } else if (starts_with(line, "set-skip ")) {
++                            g_skip_pairs = (u32)parse_dec(line + 9) * 1536u; /* argument in 0.1 ms */
+                         } else if (starts_with(line, "set-antenna ")) {
+                             cur_ant = (u32)parse_dec(line + 12);
+                             if (cur_ant == 0u) {
+@@ -1405,8 +1772,15 @@
+             }
+         }
+ 
+-        /* 3. ANALOG live receive loop */
++        /* 3. ANALOG live receive loop (fix8: demod+render of window k-1 runs in a worker thread
++         * while this thread does the unchanged sync USB dump of window k). */
++        if (cur_mode != 1 && g_pend) g_pend = 0;
++        if (cur_mode != 1) g_rx_have = 0;
+         if (cur_mode == 1) {
++            /* poll block above ran with the worker idle (joined at end of last pass) */
++            if (g_pend && (g_pj.freq != cur_freq || g_pj.ant != cur_ant)) g_pend = 0;
++            int dispatched = 0;
++            if (g_pend) { g_pend = 0; pipe_dispatch(); dispatched = 1; }
+             u32 amask;
+             if (cur_ant == 1u)      amask = 0x04u;
+             else if (cur_ant == 2u) amask = 0x08u;
+@@ -1414,83 +1788,131 @@
+ 
+             u64 since_cvbs = ever_had_cvbs ? (t_now - last_cvbs_us) : (HOLDOVER_TOTAL_US + 1ULL);
+             int in_holdover = ever_had_cvbs && (since_cvbs <= HOLDOVER_TOTAL_US);
+-            /* Gate capture on active 5.8G window when locked/in-holdover (wire-safe on v1 & v2 hooks) */
+             u32 sf_arg = in_holdover ? (IQ_FLAG_WAIT_ACTIVE | 0xffffu) : 0xffffu;
++            u8 *cbuf = g_bufs[g_wr];
+ 
+-            if (s2_cmd(fd, CMD_IQ_CAPTURE, 0x00103100u, ANALOG_IQ_BYTES, amask, sf_arg,
+-                       &rsp, g_iq_buf, sizeof(g_iq_buf), 3000) == 0) {
+-                int cvbs_ok = 0;
+-                u32 rms_x10 = 0;
+-                u32 woff = calc_wrap_off(rsp.len, rsp.status);
+-                /* Skip FFT/waterfall whenever CVBS locks OR we are actively in holdover! */
+-                int skip_fft = in_holdover ? 2 : 1;
+-                cur_dbm = process_iq_frame(g_iq_buf, rsp.len, woff, cur_ant, 1, skip_fft,
+-                                           &hsync, &cvbs_ok, &rms_x10);
+-                t_now = now_us();
+-
+-                if (cvbs_ok) {
+-                    ever_had_cvbs = 1;
+-                    last_cvbs_us  = t_now;
+-                    div.unlock_streak = 0u;
+-                    frames++;
+-                    render_canvas(1u, cur_freq, BAND_NAMES[cur_band], cur_ch, cur_dbm,
+-                                  cur_ant, div.active_ant, hsync, frames, 1, 0);
+-
+-                    /* Periodic automatic antenna diversity probe (ANT2 vs ANT3) */
+-                    if (cur_ant == 0u) {
+-                        u32 interval = (cur_dbm < -68) ? DIV_PROBE_FAST_N : DIV_PROBE_SLOW_N;
+-                        if (++div.probe_ctr >= interval) {
+-                            div.probe_ctr = 0u;
+-                            diversity_probe(fd, mhz_to_nf(cur_freq), 0, &div);
+-                        }
+-                    }
+-                    /* Zero artificial sleep when locked! */
+-                } else {
+-                    /* Distinguish O4 idle-scan 60 ms RFIC mute (rms_x10 < 50) from true weak fade */
+-                    int is_rf_mute = (rms_x10 < 50u);
+-                    since_cvbs = ever_had_cvbs ? (t_now - last_cvbs_us) : (HOLDOVER_TOTAL_US + 1ULL);
+-
+-                    if (ever_had_cvbs && since_cvbs <= HOLDOVER_TOTAL_US) {
+-                        if (is_rf_mute && since_cvbs <= HOLDOVER_SOFT_US) {
+-                            /* Brief O4 60 ms OFF gap: keep crisp frame untouched & quickly re-poll! */
+-                            sleep_ms(5);
+-                        } else {
+-                            int stage = (since_cvbs <= HOLDOVER_SOFT_US) ? 1 : 2;
+-                            frames++;
+-                            render_canvas(1u, cur_freq, BAND_NAMES[cur_band], cur_ch, cur_dbm,
+-                                          cur_ant, div.active_ant, hsync, frames, 0, stage);
+-                            if (cur_ant == 0u && !is_rf_mute && ++div.unlock_streak >= 2u) {
+-                                diversity_probe(fd, mhz_to_nf(cur_freq), 1, &div);
+-                            }
+-                            sleep_ms(5);
+-                        }
+-                    } else {
+-                        /* No CVBS lock (or holdover expired): render live RF spectrum/waterfall! */
+-                        if (skip_fft == 2) {
+-                            /* Re-run spectrum pass on this buffer since holdover just expired */
+-                            cur_dbm = process_iq_frame(g_iq_buf, rsp.len, woff, cur_ant, 1, 0,
+-                                                       &hsync, &cvbs_ok, &rms_x10);
+-                        }
+-                        if (!is_rf_mute || (t_now - last_st_us) >= 250000ULL) {
+-                            frames++;
+-                            render_canvas(1u, cur_freq, BAND_NAMES[cur_band], cur_ch, cur_dbm,
+-                                          cur_ant, div.active_ant, hsync, frames, 0, 0);
+-                        }
+-                        if (cur_ant == 0u && !is_rf_mute && ++div.probe_ctr >= 4u) {
+-                            div.probe_ctr = 0u;
+-                            diversity_probe(fd, mhz_to_nf(cur_freq), 1, &div);
+-                        }
+-                        sleep_ms(15);
+-                    }
+-                }
+-
+-                /* Periodic analog.status heartbeat (every 250 ms, even on signal loss!) */
++            u64 tc0 = now_us();
++            /* fix9: radio demod only once locked/holding (first lock always via the raw path) */
++            int use_radio = g_radio_demod && in_holdover;
++            struct rxreq want;
++            if (use_radio) { want.cmd = CMD_FM_DEMOD; want.a0 = g_win_units << 16; want.a1 = amask; want.a2 = g_skip_pairs; want.a3 = sf_arg; }
++            else           { want.cmd = CMD_IQ_CAPTURE; want.a0 = 0x00103100u; want.a1 = ANALOG_IQ_BYTES; want.a2 = amask; want.a3 = sf_arg; }
++            int ok, pre_used = 0;
++            u32 maxlen = ANALOG_IQ_BYTES;
++            /* fix10: is the reply of a pre-sent identical request waiting (or already read)? */
++            if ((g_rx_pend || g_rx_have) &&
++                (g_rx_buf != cbuf || g_rx_q.cmd != want.cmd || g_rx_q.a0 != want.a0 || g_rx_q.a1 != want.a1 ||
++                 g_rx_q.a2 != want.a2 || g_rx_q.a3 != want.a3 || g_rx_freq != cur_freq || g_rx_ant != cur_ant)) {
++                /* stale/mismatching pre-sent window: read it out and throw it away */
++                if (g_rx_pend) { g_rx_pend = 0; if (s2_recv(fd, g_rx_q.cmd, &rsp, g_rx_buf, ANALOG_IQ_BYTES, 3000) != 0) { close_sparrow2_bulk10(fd); sleep_ms(250); fd = open_sparrow2_bulk10(); } }
++                g_rx_have = 0; g_pre_miss++;
++            }
++            if (g_rx_have) {
++                rsp = g_rx_rsp; ok = g_rx_have_ok; g_rx_have = 0; pre_used = 1; g_pre_hit++;
++            } else if (g_rx_pend) {
++                g_rx_pend = 0;
++                ok = (s2_recv(fd, want.cmd, &rsp, cbuf, maxlen, 3000) == 0); pre_used = 1; g_pre_hit++;
++            } else {
++                ok = (s2_cmd(fd, want.cmd, want.a0, want.a1, want.a2, want.a3, &rsp, cbuf, maxlen, 3000) == 0);
++            }
++            if (use_radio && !ok) {
++                g_radio_fb_why = "cmd-error-or-timeout";
++                g_radio_demod = 0; g_radio_fb = 1;
++                err_str("fix9: CMD_FM_DEMOD failed, falling back to raw I/Q (set-demod radio to retry)\n");
++            }
++            u64 tc1 = now_us();
++            /* fix10: put the NEXT request on the wire now (sync OUT of 24 bytes); the device starts the next
++             * window while this thread joins the worker / sleeps / polls. Reply is read next pass. */
++            if (ok && g_presend && cur_mode == 1) {
++                u32 nrad = g_radio_demod && (ever_had_cvbs && (now_us() - last_cvbs_us) <= HOLDOVER_TOTAL_US);
++                u32 nam = (cur_ant == 1u) ? 0x04u : (cur_ant == 2u) ? 0x08u : (div.active_ant ? 0x08u : 0x04u);
++                u32 nsf = nrad ? (IQ_FLAG_WAIT_ACTIVE | 0xffffu) : sf_arg;
++                if (nrad) { g_rx_q.cmd = CMD_FM_DEMOD; g_rx_q.a0 = g_win_units << 16; g_rx_q.a1 = nam; g_rx_q.a2 = g_skip_pairs; g_rx_q.a3 = nsf; }
++                else      { g_rx_q.cmd = CMD_IQ_CAPTURE; g_rx_q.a0 = 0x00103100u; g_rx_q.a1 = ANALOG_IQ_BYTES; g_rx_q.a2 = nam; g_rx_q.a3 = nsf; }
++                g_rx_buf = g_bufs[(g_wr + 1u) % 3u]; g_rx_freq = cur_freq; g_rx_ant = cur_ant;
++                if (s2_send(fd, g_rx_q.cmd, g_rx_q.a0, g_rx_q.a1, g_rx_q.a2, g_rx_q.a3) == 0) g_rx_pend = 1;
++            }
++            u64 tc1b = now_us();
++            while (g_inn > (dispatched ? (int)g_nw - 1 : 0)) collect_oldest();   /* fix11: oldest result (nw=1: window k-1 as fix10) */
++            struct wres res; carry_take(&res);
++            u64 tc2 = now_us();
++            if (g_radio_bad) {
++                g_radio_bad = 0; g_radio_demod = 0; g_radio_fb = 1; g_radio_fb_why = "bad-reply";
++                err_str("fix9: CMD_FM_DEMOD reply malformed, falling back to raw I/Q\n");
++            }
++            u64 tsl = 0, tpr = 0;
++            u64 *acc = g_acc; static u64 last_t0; static u32 n;
++            acc[0] += g_t_req1 - g_t_req0;                         /* request send (bulk OUT) */
++            acc[1] += g_t_hdr - g_t_rx0;                           /* blocked reading the header */
++            acc[2] += g_t_end - g_t_hdr;                           /* payload reads */
++            acc[3] += tc1 - tc0;                                   /* whole capture step */
++            acc[4] += tc2 - tc1b;                                  /* join wait */
++            acc[7] += rsp.len;
++            acc[8] += pre_used;
++            acc[9] += tc1b - tc1;                                  /* pre-send cost */
++            if (last_t0) acc[10] += tc0 - last_t0;
++            last_t0 = tc0;
++            u64 tc3 = now_us();
++            if (res.valid) {
++                res.valid = 0;
++                cur_dbm = res.dbm;
++                t_now = res.t_now;
++                u64 tp0 = now_us();
++                if (res.probe) { quiesce_all(); drain_keep(fd); }   /* fix11: probe retunes antennas + changes div state */
++                if (res.probe == 1) diversity_probe(fd, mhz_to_nf(cur_freq), 0, &div);
++                else if (res.probe == 2) diversity_probe(fd, mhz_to_nf(cur_freq), 1, &div);
++                tpr = now_us() - tp0;
++                u64 ts0 = now_us();
++                if (res.sleep) sleep_ms(res.sleep);
++                tsl = now_us() - ts0;
+                 if ((t_now - last_st_us) >= 250000ULL) {
+                     last_st_us = t_now;
+-                    int link_up = cvbs_ok || (ever_had_cvbs && (t_now - last_cvbs_us) <= HOLDOVER_TOTAL_US);
++                    int link_up = res.cvbs_ok || (ever_had_cvbs && (t_now - last_cvbs_us) <= HOLDOVER_TOTAL_US);
+                     write_analog_status(link_up, cur_dbm, frames,
+                                         (u32)((t_now - t_start) / 1000000ULL));
+                 }
++            }
++            acc[11] += tsl; acc[12] += tpr; acc[13] += now_us() - tc3;   /* sleep, probe, whole post-join block */
++            if (++n == 20) {
++                char tb[640], *tp = tb;
++                tp = buf_str(tp, "fix11 windows=20 us_avg:");
++                tp = buf_str(tp, " period="); tp = buf_u64(tp, acc[10] / 19);
++                tp = buf_str(tp, " cap_step="); tp = buf_u64(tp, acc[3] / 20);
++                tp = buf_str(tp, " req_send="); tp = buf_u64(tp, acc[0] / 20);
++                tp = buf_str(tp, " hdr_wait="); tp = buf_u64(tp, acc[1] / 20);
++                tp = buf_str(tp, " payload="); tp = buf_u64(tp, acc[2] / 20);
++                tp = buf_str(tp, " presend="); tp = buf_u64(tp, acc[9] / 20);
++                tp = buf_str(tp, " join_wait="); tp = buf_u64(tp, acc[4] / 20);
++                tp = buf_str(tp, " post_join="); tp = buf_u64(tp, acc[13] / 20);
++                tp = buf_str(tp, " sleep="); tp = buf_u64(tp, acc[11] / 20);
++                tp = buf_str(tp, " probe="); tp = buf_u64(tp, acc[12] / 20);
++                tp = buf_str(tp, " job="); tp = buf_u64(tp, acc[5] / 20);
++                tp = buf_str(tp, " demod="); tp = buf_u64(tp, acc[6] / 20);
++                tp = buf_str(tp, " reply_bytes="); tp = buf_u64(tp, acc[7] / 20);
++                tp = buf_str(tp, " presend_used="); tp = buf_u64(tp, acc[8]);
++                tp = buf_str(tp, "/20 hit_total="); tp = buf_u64(tp, g_pre_hit);
++                tp = buf_str(tp, " miss_total="); tp = buf_u64(tp, g_pre_miss);
++                tp = buf_str(tp, " win_units="); tp = buf_u64(tp, g_win_units);
++                tp = buf_str(tp, " presend_on="); tp = buf_u64(tp, g_presend);
++                tp = buf_str(tp, " sleep_radio_ms="); tp = buf_u64(tp, g_sleep_radio);
++                tp = buf_str(tp, " workers="); tp = buf_u64(tp, g_nw);
++                tp = buf_str(tp, " job_t0="); tp = buf_u64(tp, g_job_n[0] ? g_job_sum[0] / g_job_n[0] : 0);
++                tp = buf_str(tp, " job_t1="); tp = buf_u64(tp, g_job_n[1] ? g_job_sum[1] / g_job_n[1] : 0);
++                tp = buf_str(tp, " jobs_t0="); tp = buf_u64(tp, g_job_n[0]);
++                tp = buf_str(tp, " jobs_t1="); tp = buf_u64(tp, g_job_n[1]);
++                tp = buf_str(tp, " join_blocked="); tp = buf_u64(tp, g_join_blk);
++                tp = buf_str(tp, " slot_busy="); tp = buf_u64(tp, g_slot_busy);
++                g_job_sum[0] = g_job_sum[1] = 0; g_job_n[0] = g_job_n[1] = 0;
++                tp = buf_str(tp, "\n");
++                write_file_atomic(ODJI_DIR "/timing.tmp", ODJI_DIR "/timing.txt", tb, (size_t)(tp - tb));
++                n = 0; for (int q = 0; q < 16; q++) acc[q] = 0;
++            }
++            if (ok) {
++                g_pj.buf = cbuf; g_pj.len = rsp.len; g_pj.status = rsp.status;
++                g_pj.ant = cur_ant; g_pj.freq = cur_freq; g_pj.band = cur_band; g_pj.ch = cur_ch;
++                g_pj.in_holdover = in_holdover; g_pj.radio = use_radio;
++                g_pend = 1;
++                g_wr = (g_wr + 1u) % 3u;
+             } else {
+                 close_sparrow2_bulk10(fd);
+                 sleep_ms(250);
+@@ -1506,6 +1928,7 @@
+     }
+ }
+ 
++#ifndef HOSTTEST
+ __attribute__((naked)) void _start(void)
+ {
+     __asm__ volatile(
+@@ -1516,3 +1939,4 @@
+         "svc #0\n"
+     );
+ }
++#endif

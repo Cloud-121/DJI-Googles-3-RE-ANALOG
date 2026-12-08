@@ -1,0 +1,15 @@
+RESULT base 7.93 seq/s
+TIMING fix10 windows=20 us_avg: period=105493 cap_step=98213 req_send=382 hdr_wait=47283 payload=50540 presend=1 join_wait=1003 post_join=1910 sleep=255 probe=505 job=69364 demod=49353 reply_bytes=154691 presend_used=0/20 hit_total=197 miss_total=2 win_units=30 presend_on=0 sleep_radio_ms=5
+STATUS link=1 color_locked=1 demod=radio demod_radio_frames=146 demod_radio_locked=126
+RESULT sleep0 9.51 seq/s
+TIMING fix10 windows=20 us_avg: period=106047 cap_step=92657 req_send=171 hdr_wait=44612 payload=47866 presend=1 join_wait=4451 post_join=893 sleep=0 probe=526 job=68921 demod=45630 reply_bytes=146550 presend_used=0/20 hit_total=197 miss_total=2 win_units=30 presend_on=0 sleep_radio_ms=0
+STATUS link=1 color_locked=1 demod=radio demod_radio_frames=402 demod_radio_locked=352
+RESULT presend 10.11 seq/s
+TIMING fix10 windows=20 us_avg: period=103162 cap_step=78346 req_send=122 hdr_wait=35868 payload=42949 presend=131 join_wait=14052 post_join=4465 sleep=0 probe=4021 job=72485 demod=44392 reply_bytes=138409 presend_used=20/20 hit_total=457 miss_total=2 win_units=30 presend_on=1 sleep_radio_ms=0
+STATUS link=1 color_locked=1 demod=radio demod_radio_frames=675 demod_radio_locked=587
+RESULT win15 20.14 seq/s
+TIMING fix10 windows=20 us_avg: period=49565 cap_step=20780 req_send=177 hdr_wait=15428 payload=6323 presend=181 join_wait=22376 post_join=3250 sleep=0 probe=2667 job=34092 demod=12564 reply_bytes=35958 presend_used=20/20 hit_total=996 miss_total=3 win_units=15 presend_on=1 sleep_radio_ms=0
+STATUS link=1 color_locked=1 demod=radio demod_radio_frames=1218 demod_radio_locked=1062
+LOG s2_sdr_daemon v2 online (Sparrow2 USB3 5GHz SDR <-> ODJI analog-menu)
+
+[exited with code 0]

@@ -1,0 +1,14 @@
+/* WeAct ESP32-S3 Mini (ESP32-S3FH4R2): 2 MB quad PSRAM, 4 MB flash, only the native USB-C.
+ * Console + shell on the native USB serial/JTAG instead of UART0. */
+&psram0 {
+	size = <0x200000>;
+};
+&usb_serial {
+	status = "okay";
+};
+/ {
+	chosen {
+		zephyr,console = &usb_serial;
+		zephyr,shell-uart = &usb_serial;
+	};
+};

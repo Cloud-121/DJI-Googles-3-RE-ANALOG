@@ -1,0 +1,3 @@
+mainmenu "fpv_bars_tx: FM colour bars on the air, loop transmit on the ESP32-S3"
+
+source "Kconfig.zephyr"

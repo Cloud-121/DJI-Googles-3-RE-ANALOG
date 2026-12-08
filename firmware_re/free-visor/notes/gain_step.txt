@@ -1,0 +1,10 @@
+orig {'0x712861bc': '0x80007', '0x712861c0': '0x60005', '0x712861c4': '0x80007'}
+baseline   seq/s 19.07 locked/s 8.88  signal_db min -88 med -56 max -32  levels [-88, -87, -86, -83, -56, -38, -36, -35, -34, -32]
+  now {'0x712861bc': '0x40003', '0x712861c0': '0x20001', '0x712861c4': '0x40003'}
+minus4     seq/s 19.39 locked/s 9.98  signal_db min -88 med -56 max -35  levels [-88, -87, -86, -56, -38, -36, -35]
+  now {'0x712861bc': '0xe000d', '0x712861c0': '0xc000b', '0x712861c4': '0xe000d'}
+plus6      seq/s 20.34 locked/s 8.94  signal_db min -88 med -86 max -35  levels [-88, -87, -86, -57, -56, -38, -35]
+  now {'0x712861bc': '0x80007', '0x712861c0': '0x60005', '0x712861c4': '0x80007'}
+restored   seq/s 20.89 locked/s 9.09  signal_db min -88 med -57 max -35  levels [-88, -86, -57, -38, -36, -35]
+final {'0x712861bc': '0x80007', '0x712861c0': '0x60005', '0x712861c4': '0x80007'}
+ESP stopped gain 0

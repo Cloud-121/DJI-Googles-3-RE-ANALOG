@@ -1,0 +1,274 @@
+diff -ruN b/sdr/s2_sdr_daemon.c c/sdr/s2_sdr_daemon.c
+--- b/sdr/s2_sdr_daemon.c	2026-12-07 23:13:19.713693196 -0800
++++ c/sdr/s2_sdr_daemon.c	2026-12-07 23:13:19.714201790 -0800
+@@ -392,19 +392,38 @@
+     return 0;
+ }
+ 
+-static int s2_cmd(int fd, u32 cmd, u32 a0, u32 a1, u32 a2, u32 a3,
+-                  struct odji_rsp *rsp, void *payload, u32 max_len, u32 tmo)
++/* fix10: s2_cmd split into send half + receive half (same sync ioctls, same 64 KB reads) so the
++ * main loop can send the NEXT capture request before it joins the worker (see notes/fix10.md).
++ * g_t_* = per-stage timestamps (us) of the last command, read by the timing block. */
++static u64 now_us(void);
++static u64 g_t_req0, g_t_req1, g_t_rx0, g_t_hdr, g_t_end;
++static int s2_send(int fd, u32 cmd, u32 a0, u32 a1, u32 a2, u32 a3)
+ {
+     struct odji_req req = { ODJI_MAGIC, cmd, a0, a1, a2, a3 };
+-    if (bulk_xfer(fd, EP_OUT, &req, sizeof(req), 2000) != (s64)sizeof(req)) return -1;
++    g_t_req0 = now_us();
++    s64 r = bulk_xfer(fd, EP_OUT, &req, sizeof(req), 2000);
++    g_t_req1 = now_us();
++    return r != (s64)sizeof(req) ? -1 : 0;
++}
++static int s2_recv(int fd, u32 cmd, struct odji_rsp *rsp, void *payload, u32 max_len, u32 tmo)
++{
++    g_t_rx0 = now_us();
+     if (bulk_read_exact(fd, (u8 *)rsp, sizeof(*rsp), tmo) != 0) return -1;
++    g_t_hdr = now_us();
+     if (rsp->magic != ODJI_MAGIC || rsp->cmd != cmd) return -1;
+     if (rsp->len > 0) {
+         if (!payload || rsp->len > max_len) return -1;
+         if (bulk_read_exact(fd, (u8 *)payload, rsp->len, tmo) != 0) return -1;
+     }
++    g_t_end = now_us();
+     return 0;
+ }
++static int s2_cmd(int fd, u32 cmd, u32 a0, u32 a1, u32 a2, u32 a3,
++                  struct odji_rsp *rsp, void *payload, u32 max_len, u32 tmo)
++{
++    if (s2_send(fd, cmd, a0, a1, a2, a3) != 0) return -1;
++    return s2_recv(fd, cmd, rsp, payload, max_len, tmo);
++}
+ 
+ static s32 read_soc_temp_c(void)
+ {
+@@ -1222,6 +1241,19 @@
+  * Thread structure idea (capture thread / demod thread, double buffer) after gilankpam/kepyur
+  * native/ (GPL-2.0). Only the demod+render half is moved; USB reads are unchanged. */
+ struct wjob { u8 *buf; u32 len, status, ant, freq, band, ch; int in_holdover; int radio; };
++/* fix10 state */
++static u32 g_win_units = 30u;      /* radio window in 64 KB units of I/Q (30 = 0x1e0000 = 16 ms = fix9); set-window N */
++static u32 g_presend = 1u;         /* set-presend 0|1 */
++static u32 g_sleep_radio = 0u;     /* ms slept after a radio window (fix9: 5); set-sleep N */
++static u64 g_dem_us;               /* worker: demod part of the last job */
++struct rxreq { u32 cmd, a0, a1, a2, a3; };
++static struct rxreq g_rx_q;        /* request that is on the wire (reply not yet read) */
++static int g_rx_pend;              /* 1 = request sent, reply unread */
++static int g_rx_have;              /* 1 = reply already read into g_rx_buf (drained early) */
++static int g_rx_have_ok;
++static struct odji_rsp g_rx_rsp;
++static u8 *g_rx_buf;
++static u32 g_pre_hit, g_pre_miss, g_rx_freq, g_rx_ant;
+ struct wres { int valid; s32 dbm; u64 t_now; int probe; u32 sleep; int cvbs_ok; };
+ static u8 g_iq_buf2[ANALOG_IQ_BYTES];
+ static u8 *g_bufs[2] = { g_iq_buf, g_iq_buf2 };
+@@ -1248,6 +1280,7 @@
+     if (j->radio) dbm = process_radio_frame(j->buf, j->len, &hsync, &cvbs_ok, &rms_x10);
+     else          dbm = process_iq_frame(j->buf, j->len, woff, j->ant, 1, skip_fft, &hsync, &cvbs_ok, &rms_x10);
+     u64 t_now = now_us();
++    g_dem_us = t_now - tj0;
+     struct wres r; r.valid = 1; r.dbm = dbm; r.t_now = t_now; r.probe = 0; r.sleep = 0; r.cvbs_ok = cvbs_ok;
+     if (cvbs_ok) {
+         ever_had_cvbs = 1; last_cvbs_us = t_now; div.unlock_streak = 0u;
+@@ -1268,7 +1301,7 @@
+                 frames++;
+                 render_canvas(1u, j->freq, BAND_NAMES[j->band], j->ch, dbm, j->ant, div.active_ant, hsync, frames, 0, stage);
+                 if (j->ant == 0u && !is_rf_mute && ++div.unlock_streak >= 2u) r.probe = 2;
+-                r.sleep = 5;
++                r.sleep = j->radio ? g_sleep_radio : 5;
+             }
+         } else {
+             if (skip_fft == 2 && !j->radio) {
+@@ -1330,6 +1363,15 @@
+     __atomic_thread_fence(__ATOMIC_ACQUIRE);
+ }
+ 
++/* fix10: read the reply of a pre-sent request now (before any other device command is sent) and keep it. */
++static void drain_keep(int fd)
++{
++    if (!g_rx_pend) return;
++    g_rx_pend = 0;
++    g_rx_have_ok = (s2_recv(fd, g_rx_q.cmd, &g_rx_rsp, g_rx_buf, ANALOG_IQ_BYTES, 3000) == 0);
++    g_rx_have = 1;
++}
++
+ int c_main(int argc, char **argv)
+ {
+     sys_mkdir(ODJI_DIR, 0777);
+@@ -1498,6 +1540,7 @@
+                 if (cn > 0) {
+                     cbuf[cn] = 0;
+                     if ((size_t)cn < cmd_pos) cmd_pos = 0u;
++                    if ((size_t)cn != cmd_pos) drain_keep(fd);   /* fix10: new commands may talk to the device */
+                     char *line = cbuf + cmd_pos;
+                     while (*line) {
+                         char *nl = line;
+@@ -1557,6 +1600,13 @@
+                         } else if (starts_with(line, "set-demod ")) {
+                             if (starts_with(line + 10, "radio")) { g_radio_demod = 1; g_radio_fb = 0; g_radio_fb_why = ""; }
+                             else if (starts_with(line + 10, "arm")) { g_radio_demod = 0; g_radio_fb = 0; g_radio_fb_why = ""; }
++                        } else if (starts_with(line, "set-window ")) {
++                            u32 w = (u32)parse_dec(line + 11);   /* fix10: radio window, 64 KB units, 30 = 16 ms (default) */
++                            if (w >= 4u && w <= 30u) g_win_units = w;
++                        } else if (starts_with(line, "set-presend ")) {
++                            g_presend = (u32)parse_dec(line + 12) ? 1u : 0u;
++                        } else if (starts_with(line, "set-sleep ")) {
++                            u32 w = (u32)parse_dec(line + 10); if (w <= 50u) g_sleep_radio = w;
+                         } else if (starts_with(line, "set-skip ")) {
+                             g_skip_pairs = (u32)parse_dec(line + 9) * 1536u; /* argument in 0.1 ms */
+                         } else if (starts_with(line, "set-antenna ")) {
+@@ -1587,6 +1637,7 @@
+         /* 3. ANALOG live receive loop (fix8: demod+render of window k-1 runs in a worker thread
+          * while this thread does the unchanged sync USB dump of window k). */
+         if (cur_mode != 1 && g_pend) g_pend = 0;
++        if (cur_mode != 1) g_rx_have = 0;
+         if (cur_mode == 1) {
+             /* poll block above ran with the worker idle (joined at end of last pass) */
+             if (g_pend && (g_pj.freq != cur_freq || g_pj.ant != cur_ant)) g_pend = 0;
+@@ -1601,58 +1652,81 @@
+             u32 sf_arg = in_holdover ? (IQ_FLAG_WAIT_ACTIVE | 0xffffu) : 0xffffu;
+             u8 *cbuf = g_bufs[g_wr];
+ 
+-#ifdef TIMING
+             u64 tc0 = now_us();
+-#endif
+             /* fix9: radio demod only once locked/holding (first lock always via the raw path) */
+             int use_radio = g_radio_demod && in_holdover;
+-            int ok;
+-            if (use_radio) {
+-                ok = (s2_cmd(fd, CMD_FM_DEMOD, ANALOG_IQ_BYTES, amask, g_skip_pairs, sf_arg,
+-                             &rsp, cbuf, ANALOG_IQ_BYTES, 3000) == 0);
+-                if (!ok) { g_radio_fb_why = "cmd-error-or-timeout"; }
++            struct rxreq want;
++            if (use_radio) { want.cmd = CMD_FM_DEMOD; want.a0 = g_win_units << 16; want.a1 = amask; want.a2 = g_skip_pairs; want.a3 = sf_arg; }
++            else           { want.cmd = CMD_IQ_CAPTURE; want.a0 = 0x00103100u; want.a1 = ANALOG_IQ_BYTES; want.a2 = amask; want.a3 = sf_arg; }
++            int ok, pre_used = 0;
++            u32 maxlen = ANALOG_IQ_BYTES;
++            /* fix10: is the reply of a pre-sent identical request waiting (or already read)? */
++            if ((g_rx_pend || g_rx_have) &&
++                (g_rx_buf != cbuf || g_rx_q.cmd != want.cmd || g_rx_q.a0 != want.a0 || g_rx_q.a1 != want.a1 ||
++                 g_rx_q.a2 != want.a2 || g_rx_q.a3 != want.a3 || g_rx_freq != cur_freq || g_rx_ant != cur_ant)) {
++                /* stale/mismatching pre-sent window: read it out and throw it away */
++                if (g_rx_pend) { g_rx_pend = 0; if (s2_recv(fd, g_rx_q.cmd, &rsp, g_rx_buf, ANALOG_IQ_BYTES, 3000) != 0) { close_sparrow2_bulk10(fd); sleep_ms(250); fd = open_sparrow2_bulk10(); } }
++                g_rx_have = 0; g_pre_miss++;
++            }
++            if (g_rx_have) {
++                rsp = g_rx_rsp; ok = g_rx_have_ok; g_rx_have = 0; pre_used = 1; g_pre_hit++;
++            } else if (g_rx_pend) {
++                g_rx_pend = 0;
++                ok = (s2_recv(fd, want.cmd, &rsp, cbuf, maxlen, 3000) == 0); pre_used = 1; g_pre_hit++;
+             } else {
+-                ok = (s2_cmd(fd, CMD_IQ_CAPTURE, 0x00103100u, ANALOG_IQ_BYTES, amask, sf_arg,
+-                             &rsp, cbuf, ANALOG_IQ_BYTES, 3000) == 0);
++                ok = (s2_cmd(fd, want.cmd, want.a0, want.a1, want.a2, want.a3, &rsp, cbuf, maxlen, 3000) == 0);
+             }
+             if (use_radio && !ok) {
++                g_radio_fb_why = "cmd-error-or-timeout";
+                 g_radio_demod = 0; g_radio_fb = 1;
+                 err_str("fix9: CMD_FM_DEMOD failed, falling back to raw I/Q (set-demod radio to retry)\n");
+             }
+-#ifdef TIMING
+             u64 tc1 = now_us();
+-#endif
++            /* fix10: put the NEXT request on the wire now (sync OUT of 24 bytes); the device starts the next
++             * window while this thread joins the worker / sleeps / polls. Reply is read next pass. */
++            if (ok && g_presend && cur_mode == 1) {
++                u32 nrad = g_radio_demod && (ever_had_cvbs && (now_us() - last_cvbs_us) <= HOLDOVER_TOTAL_US);
++                u32 nam = (cur_ant == 1u) ? 0x04u : (cur_ant == 2u) ? 0x08u : (div.active_ant ? 0x08u : 0x04u);
++                u32 nsf = nrad ? (IQ_FLAG_WAIT_ACTIVE | 0xffffu) : sf_arg;
++                if (nrad) { g_rx_q.cmd = CMD_FM_DEMOD; g_rx_q.a0 = g_win_units << 16; g_rx_q.a1 = nam; g_rx_q.a2 = g_skip_pairs; g_rx_q.a3 = nsf; }
++                else      { g_rx_q.cmd = CMD_IQ_CAPTURE; g_rx_q.a0 = 0x00103100u; g_rx_q.a1 = ANALOG_IQ_BYTES; g_rx_q.a2 = nam; g_rx_q.a3 = nsf; }
++                g_rx_buf = g_bufs[g_wr ^ 1u]; g_rx_freq = cur_freq; g_rx_ant = cur_ant;
++                if (s2_send(fd, g_rx_q.cmd, g_rx_q.a0, g_rx_q.a1, g_rx_q.a2, g_rx_q.a3) == 0) g_rx_pend = 1;
++            }
++            u64 tc1b = now_us();
+             worker_join();           /* result of window k-1 */
++            u64 tc2 = now_us();
+             if (g_radio_bad) {
+                 g_radio_bad = 0; g_radio_demod = 0; g_radio_fb = 1; g_radio_fb_why = "bad-reply";
+                 err_str("fix9: CMD_FM_DEMOD reply malformed, falling back to raw I/Q\n");
+             }
+-#ifdef TIMING
+-            {
+-                static u64 acc_cap, acc_wait, acc_job, acc_per, last; static u32 n;
+-                u64 tc2 = now_us();
+-                acc_cap += tc1 - tc0; acc_wait += tc2 - tc1; acc_job += g_job_us;
+-                if (last) acc_per += tc2 - last;
+-                last = tc2;
+-                if (++n == 20) {
+-                    char tb[200], *tp = tb;
+-                    tp = buf_str(tp, "cap_us="); tp = buf_u64(tp, acc_cap / 20);
+-                    tp = buf_str(tp, " wait_us="); tp = buf_u64(tp, acc_wait / 20);
+-                    tp = buf_str(tp, " job_us="); tp = buf_u64(tp, acc_job / 20);
+-                    tp = buf_str(tp, " period_us="); tp = buf_u64(tp, acc_per / 19);
+-                    tp = buf_str(tp, "\n");
+-                    write_file_atomic(ODJI_DIR "/timing.tmp", ODJI_DIR "/timing.txt", tb, (size_t)(tp - tb));
+-                    n = 0; acc_cap = acc_wait = acc_job = acc_per = 0;
+-                }
+-            }
+-#endif
++            u64 tsl = 0, tpr = 0;
++            static u64 acc[16], last_t0; static u32 n;
++            acc[0] += g_t_req1 - g_t_req0;                         /* request send (bulk OUT) */
++            acc[1] += g_t_hdr - g_t_rx0;                           /* blocked reading the header */
++            acc[2] += g_t_end - g_t_hdr;                           /* payload reads */
++            acc[3] += tc1 - tc0;                                   /* whole capture step */
++            acc[4] += tc2 - tc1b;                                  /* join wait */
++            acc[5] += g_job_us;                                    /* worker job total */
++            acc[6] += g_dem_us;                                    /* worker demod part */
++            acc[7] += rsp.len;
++            acc[8] += pre_used;
++            acc[9] += tc1b - tc1;                                  /* pre-send cost */
++            if (last_t0) acc[10] += tc0 - last_t0;
++            last_t0 = tc0;
++            u64 tc3 = now_us();
+             if (g_res.valid) {
+                 g_res.valid = 0;
+                 cur_dbm = g_res.dbm;
+                 t_now = g_res.t_now;
++                u64 tp0 = now_us();
++                if (g_res.probe) { drain_keep(fd); }
+                 if (g_res.probe == 1) diversity_probe(fd, mhz_to_nf(cur_freq), 0, &div);
+                 else if (g_res.probe == 2) diversity_probe(fd, mhz_to_nf(cur_freq), 1, &div);
++                tpr = now_us() - tp0;
++                u64 ts0 = now_us();
+                 if (g_res.sleep) sleep_ms(g_res.sleep);
++                tsl = now_us() - ts0;
+                 if ((t_now - last_st_us) >= 250000ULL) {
+                     last_st_us = t_now;
+                     int link_up = g_res.cvbs_ok || (ever_had_cvbs && (t_now - last_cvbs_us) <= HOLDOVER_TOTAL_US);
+@@ -1660,6 +1734,33 @@
+                                         (u32)((t_now - t_start) / 1000000ULL));
+                 }
+             }
++            acc[11] += tsl; acc[12] += tpr; acc[13] += now_us() - tc3;   /* sleep, probe, whole post-join block */
++            if (++n == 20) {
++                char tb[420], *tp = tb;
++                tp = buf_str(tp, "fix10 windows=20 us_avg:");
++                tp = buf_str(tp, " period="); tp = buf_u64(tp, acc[10] / 19);
++                tp = buf_str(tp, " cap_step="); tp = buf_u64(tp, acc[3] / 20);
++                tp = buf_str(tp, " req_send="); tp = buf_u64(tp, acc[0] / 20);
++                tp = buf_str(tp, " hdr_wait="); tp = buf_u64(tp, acc[1] / 20);
++                tp = buf_str(tp, " payload="); tp = buf_u64(tp, acc[2] / 20);
++                tp = buf_str(tp, " presend="); tp = buf_u64(tp, acc[9] / 20);
++                tp = buf_str(tp, " join_wait="); tp = buf_u64(tp, acc[4] / 20);
++                tp = buf_str(tp, " post_join="); tp = buf_u64(tp, acc[13] / 20);
++                tp = buf_str(tp, " sleep="); tp = buf_u64(tp, acc[11] / 20);
++                tp = buf_str(tp, " probe="); tp = buf_u64(tp, acc[12] / 20);
++                tp = buf_str(tp, " job="); tp = buf_u64(tp, acc[5] / 20);
++                tp = buf_str(tp, " demod="); tp = buf_u64(tp, acc[6] / 20);
++                tp = buf_str(tp, " reply_bytes="); tp = buf_u64(tp, acc[7] / 20);
++                tp = buf_str(tp, " presend_used="); tp = buf_u64(tp, acc[8]);
++                tp = buf_str(tp, "/20 hit_total="); tp = buf_u64(tp, g_pre_hit);
++                tp = buf_str(tp, " miss_total="); tp = buf_u64(tp, g_pre_miss);
++                tp = buf_str(tp, " win_units="); tp = buf_u64(tp, g_win_units);
++                tp = buf_str(tp, " presend_on="); tp = buf_u64(tp, g_presend);
++                tp = buf_str(tp, " sleep_radio_ms="); tp = buf_u64(tp, g_sleep_radio);
++                tp = buf_str(tp, "\n");
++                write_file_atomic(ODJI_DIR "/timing.tmp", ODJI_DIR "/timing.txt", tb, (size_t)(tp - tb));
++                n = 0; for (int q = 0; q < 16; q++) acc[q] = 0;
++            }
+             if (ok) {
+                 g_pj.buf = cbuf; g_pj.len = rsp.len; g_pj.status = rsp.status;
+                 g_pj.ant = cur_ant; g_pj.freq = cur_freq; g_pj.band = cur_band; g_pj.ch = cur_ch;

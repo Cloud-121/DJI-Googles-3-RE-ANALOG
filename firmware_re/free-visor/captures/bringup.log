@@ -1,0 +1,37 @@
+[*] Preflight: product=e3t_zv902 build=38460 pigeon_current_type=za530_pro -> stage_dir=/vendor/modem_firmware/sparrow2/za530_pro
+[*] Digests:   ap.img=58b074006d34cfe9 (plain_ck=0xbc2e9631) l1c.img=05563b6cd1182ba8 (plain_ck=0x4e891ef0)
+  [WARN] /dev/.pigeon_bringup_done absent (stock modem may not have finished boot)
+[*] Target Goggles 3 (e3t_zv902, fw 01.00.1400) detected at adb transport 9
+OpenDJI/sdr/s2_ap_hook_g3.bin: 1 file pushed, 0 skipped. 63.5 MB/s (4255 bytes in 0.000s)
+OpenDJI/sdr/s2_usb3_ctl: 1 file pushed, 0 skipped. 217.2 MB/s (21272 bytes in 0.000s)
+[*] s2_ap_hook_g3.bin: 4255 B -> 0x00051000 (copy 0x2000 B)
+[*] Stopping dji_sdrs_agent and pulsing gpio0 reset...
+[*] BootROM 2ca3:0040 at /dev/bus/usb/001/004; running brload...
+brload: 131072 bytes
+  enuflag sent
+  got 'D'
+  header sent
+  got 'J'
+  image sent (131072 bytes)
+  got 'I'
+brload OK
+[*] Sparrow2 LK fastboot 18d1:d00d at /dev/bus/usb/001/005
+[+] LK console ']' synced
+[+] All 12 stock Sparrow2 images staged from /vendor/modem_firmware/sparrow2/za530_pro
+[*] Pre-patch 0x894: dw 0x894 8
+0x00000894: 0004b95c 0000a625 
+]
+[*] Hook @ 0x51000: dw 0x51000 16
+0x00051000: 23e0f04f b530220c 2d98f8c3 4a1cb08d 
+]
+[+] L1C Band 4 expanded to full 5470.5..5969.5 MHz (NF 0x08ec..0x0adf)
+[*] Triggering LK stock AP boot (0x6110bcd4) via fbflash modem-sparrow-dsp (/vendor/modem_firmware/sparrow2/za530_pro/dsp.img)...
+[*] Trigger fbflash result: fb> download:0003e6a0
+fb< DATA0003e6a0
+fb< OKAY
+fb> flash:modem-sparrow-dsp
+fb< OKAY
+[+] Hooked AP enumerated 2ca3:1020 at /sys/bus/usb/devices/2-1 (speed=5000 Mbps)!
+[*] Pre-sdrs_agent ping (rc=0): PONG tick=3152 dump_id=0xc4670000 dump_cfg=0x00130101 dump_dst=0x731d8000 rxdfetop=0xc4680000 rfc_id=0xc4680000 txpool=1342308352x0
+[*] Starting dji.sdrs_agent_service=1 (stock 5.8 GHz RFIC/RXDFE bringup)...
+[+++] POST-SDRS_AGENT USB 3.0 PING OK: PONG tick=6732 dump_id=0xc4670000 dump_cfg=0x00130101 dump_dst=0x731d8000 rxdfetop=0xc4680000 rfc_id=0xc4680000 txpool=1342308352x0
